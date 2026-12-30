@@ -1,5 +1,7 @@
 'use client';
 
+import { stripMarkdown } from '@/lib/strip-markdown';
+
 interface Message {
   id: string;
   content: string;
@@ -7,8 +9,15 @@ interface Message {
   created_at: string;
 }
 
-export default function MessageBubble({ message }: { message: Message }) {
+export default function MessageBubble({
+  message,
+  isStreaming = false,
+}: {
+  message: Message;
+  isStreaming?: boolean;
+}) {
   const isUser = message.role === 'user';
+  const displayContent = isUser ? message.content : stripMarkdown(message.content);
 
   return (
     <div className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
@@ -28,14 +37,24 @@ export default function MessageBubble({ message }: { message: Message }) {
               : 'bg-muted text-foreground rounded-tl-none'
           }`}
         >
-          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">{message.content}</p>
+          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+            {displayContent}
+            {isStreaming && (
+              <span
+                aria-hidden="true"
+                className="inline-block w-1.5 h-4 ml-0.5 align-middle bg-foreground/70 animate-pulse rounded-[1px]"
+              />
+            )}
+          </p>
         </div>
-        <p className="text-xs text-muted-foreground mt-2 px-1">
-          {new Date(message.created_at).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-          })}
-        </p>
+        {!isStreaming && (
+          <p className="text-xs text-muted-foreground mt-2 px-1">
+            {new Date(message.created_at).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </p>
+        )}
       </div>
     </div>
   );
