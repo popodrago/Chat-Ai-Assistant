@@ -16,6 +16,7 @@ import {
   OperationType,
 } from '@/firebase';
 import { Button } from '@/components/ui/button';
+import { stripMarkdown } from '@/lib/strip-markdown';
 import MessageBubble from './message-bubble';
 
 const MESSAGE_MAX_LENGTH = 5000;
@@ -43,8 +44,22 @@ export default function ChatInterface({
   const [conversationTitle, setConversationTitle] = useState('AI Assistant');
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [streamingContent, setStreamingContent] = useState('');
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Cancel any active stream or reveal timer on unmount / conversation switch
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      if (revealTimerRef.current) {
+        clearInterval(revealTimerRef.current);
+        revealTimerRef.current = null;
+      }
+    };
+  }, [conversationId]);
 
   // Listen to parent conversation metadata (title)
   useEffect(() => {
@@ -77,6 +92,7 @@ export default function ChatInterface({
 
     setLoadingMessages(true);
     setMessages([]);
+    setStreamingContent('');
     setError(null);
 
     const path = `conversations/${conversationId}/messages`;
@@ -110,10 +126,17 @@ export default function ChatInterface({
     return () => unsubscribe();
   }, [userId, conversationId]);
 
-  // Scroll to bottom when messages change
+  // Scroll down smoothly as messages and streamed words appear
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [messages, streamingContent, loading]);
+
+  const stopRevealTimer = () => {
+    if (revealTimerRef.current) {
+      clearInterval(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+  };
 
   const handleSendMessage = async () => {
     if (!input.trim() || !conversationId || loading) return;
@@ -128,6 +151,7 @@ export default function ChatInterface({
 
     setInput('');
     setError(null);
+    setStreamingContent('');
     setLoading(true);
 
     try {
@@ -162,44 +186,133 @@ export default function ChatInterface({
       return;
     }
 
+    // 2. Stream AI response with a smooth live typing flow
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    let fullText = '';
+    let displayedLength = 0;
+    let streamDone = false;
+    let streamError: string | null = null;
+
+    const waitForRevealDrain = () =>
+      new Promise<void>((resolve) => {
+        stopRevealTimer();
+        revealTimerRef.current = setInterval(() => {
+          if (controller.signal.aborted) {
+            stopRevealTimer();
+            resolve();
+            return;
+          }
+
+          const remaining = fullText.length - displayedLength;
+          if (remaining > 0) {
+            // Pace output like natural live typing, speeding up gently if far behind
+            const step =
+              remaining > 180 ? 8 : remaining > 80 ? 4 : remaining > 30 ? 2 : 1;
+            displayedLength = Math.min(fullText.length, displayedLength + step);
+            setStreamingContent(fullText.slice(0, displayedLength));
+          } else if (streamDone) {
+            stopRevealTimer();
+            resolve();
+          }
+        }, 20);
+      });
+
+    const drainPromise = waitForRevealDrain();
+
     try {
-      // 2. Generate AI response via server-side API route with thread history
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: userMessage, history: priorHistory }),
+        signal: controller.signal,
       });
 
       const contentType = res.headers.get('content-type') || '';
-      const data = contentType.includes('application/json') ? await res.json() : null;
+
       if (!res.ok) {
+        streamDone = true;
+        const data = contentType.includes('application/json') ? await res.json() : null;
         if (res.status === 404 && !data) {
-          setError(
-            'AI chat requires a server runtime for /api/chat. Static hosting like GitHub Pages cannot run server API routes.'
-          );
+          streamError =
+            'AI chat requires a server runtime for /api/chat. Static hosting like GitHub Pages cannot run server API routes.';
         } else {
-          setError(data?.error || 'Failed to generate AI response.');
+          streamError = data?.error || 'Failed to generate AI response.';
         }
+        await drainPromise;
+        setError(streamError);
         return;
       }
 
-      const aiResponse =
-        typeof data?.reply === 'string' ? data.reply.trim().slice(0, MESSAGE_MAX_LENGTH) : '';
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
 
-      if (aiResponse) {
-        // 3. Atomically save AI response and update conversation metadata
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          sseBuffer += decoder.decode(value, { stream: true });
+          const parts = sseBuffer.split('\n\n');
+          sseBuffer = parts.pop() || '';
+
+          for (const part of parts) {
+            const line = part
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            const rawJson = line.slice(5).trim();
+            if (!rawJson) continue;
+
+            try {
+              const payload = JSON.parse(rawJson);
+              if (typeof payload.text === 'string' && payload.text.length > 0) {
+                fullText += payload.text;
+              } else if (typeof payload.error === 'string' && payload.error) {
+                streamError = payload.error;
+              }
+            } catch {
+              // Ignore malformed partial chunk
+            }
+          }
+        }
+      } else {
+        const data = contentType.includes('application/json') ? await res.json() : null;
+        if (typeof data?.reply === 'string') {
+          fullText = data.reply;
+        }
+      }
+
+      streamDone = true;
+      await drainPromise;
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      if (streamError) {
+        setError(streamError);
+      }
+
+      const cleanedReply = stripMarkdown(fullText).trim().slice(0, MESSAGE_MAX_LENGTH);
+
+      if (cleanedReply) {
+        // 3. Persist the final assistant message once to Firestore
         try {
           const replyBatch = writeBatch(db);
           const aiMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
           replyBatch.set(aiMessageRef, {
             conversationId,
             userId,
-            content: aiResponse,
+            content: cleanedReply,
             role: 'assistant',
             createdAt: serverTimestamp(),
           });
           replyBatch.update(doc(db, 'conversations', conversationId), {
-            lastMessage: aiResponse.slice(0, LAST_MESSAGE_MAX_LENGTH),
+            lastMessage: cleanedReply.slice(0, LAST_MESSAGE_MAX_LENGTH),
             updatedAt: serverTimestamp(),
           });
           await replyBatch.commit();
@@ -208,9 +321,17 @@ export default function ChatInterface({
         }
       }
     } catch (err) {
+      streamDone = true;
+      stopRevealTimer();
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to reach the AI service.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setStreamingContent('');
+        setLoading(false);
+      }
     }
   };
 
@@ -231,7 +352,7 @@ export default function ChatInterface({
             <div className="flex items-center justify-center py-12">
               <p className="text-sm text-muted-foreground">Loading messages...</p>
             </div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && !loading ? (
             <div className="flex flex-col items-center justify-center h-full text-center py-12">
               <div className="mb-4 p-3 rounded-full bg-muted">
                 <svg className="w-8 h-8 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -242,9 +363,37 @@ export default function ChatInterface({
               <p className="text-muted-foreground max-w-xs">Ask me anything and I&apos;ll do my best to help you</p>
             </div>
           ) : (
-            messages.map((message) => (
-              <MessageBubble key={message.id} message={message} />
-            ))
+            <>
+              {messages.map((message) => (
+                <MessageBubble key={message.id} message={message} />
+              ))}
+              {loading && streamingContent && (
+                <MessageBubble
+                  message={{
+                    id: 'streaming-reply',
+                    role: 'assistant',
+                    content: streamingContent,
+                    created_at: new Date().toISOString(),
+                  }}
+                  isStreaming
+                />
+              )}
+              {loading && !streamingContent && (
+                <div className="flex gap-3 justify-start">
+                  <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center flex-shrink-0">
+                    <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
+                      <path d="M10.5 1.5H5.75A2.25 2.25 0 003.5 3.75v12.5A2.25 2.25 0 005.75 18.5h8.5a2.25 2.25 0 002.25-2.25V10" />
+                      <path d="M10 5h5m-5 4h5m-5 4h3" strokeWidth={1.5} stroke="currentColor" fill="none" />
+                    </svg>
+                  </div>
+                  <div className="bg-muted text-foreground rounded-2xl rounded-tl-none px-4 py-3 flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '0ms' }} />
+                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '150ms' }} />
+                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '300ms' }} />
+                  </div>
+                </div>
+              )}
+            </>
           )}
           <div ref={messagesEndRef} />
         </div>
