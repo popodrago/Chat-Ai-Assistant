@@ -28,7 +28,7 @@ export default function MessageBubble({ message }: { message: Message }) {
               : 'bg-muted text-foreground rounded-tl-none'
           }`}
         >
-          <p className="text-sm leading-relaxed break-words">{message.content}</p>
+          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">{message.content}</p>
         </div>
         <p className="text-xs text-muted-foreground mt-2 px-1">
           {new Date(message.created_at).toLocaleTimeString([], {

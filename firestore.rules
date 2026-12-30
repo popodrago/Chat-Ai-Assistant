@@ -1,87 +1,132 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // ===============================================================
-    // Assumed Data Model
-    // ===============================================================
-    //
-    // Collection: conversations
-    // Document ID: auto-generated
-    // Fields:
-    //   - userId: string (required) - Owner of the conversation
-    //   - createdAt: timestamp (required) - Creation time
-    //   - lastMessage: string (optional) - Preview of last message
-    //
-    // Collection: conversations/{conversationId}/messages
-    // Document ID: auto-generated
-    // Fields:
-    //   - conversationId: string (required)
-    //   - userId: string (required) - Author of the message
-    //   - role: string (required) - 'user' or 'assistant'
-    //   - content: string (required) - Message text
-    //   - createdAt: timestamp (required) - Creation time
-    //
-    // ===============================================================
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
 
     // ===============================================================
     // Helper Functions
     // ===============================================================
-    
-    function isAuthenticated() {
+
+    function isSignedIn() {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
-    function isAdmin() {
-      return isAuthenticated() && 
-        (request.auth.token.email == "pacificmugisha57@gmail.com" && request.auth.token.email_verified == true);
+    function parentConversation(conversationId) {
+      return get(/databases/$(database)/documents/conversations/$(conversationId));
     }
 
-    function hasRequiredFields(fields) {
-      return request.resource.data.keys().hasAll(fields);
-    }
-
-    function hasOnlyAllowedFields(fields) {
-      return request.resource.data.keys().hasOnly(fields);
-    }
-
-    function isValidConversation(data) {
-      return hasRequiredFields(['userId', 'createdAt']) &&
-             data.userId is string &&
-             data.createdAt is timestamp;
-    }
-
-    function isValidMessage(data) {
-      return hasRequiredFields(['conversationId', 'userId', 'role', 'content', 'createdAt']) &&
-             data.conversationId is string &&
-             data.userId is string &&
-             data.role in ['user', 'assistant'] &&
-             data.content is string && data.content.size() <= 5000 &&
-             data.createdAt is timestamp;
+    function isParentConversationOwner(conversationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+        parentConversation(conversationId).data.userId == request.auth.uid;
     }
 
     // ===============================================================
-    // Rules
+    // Validation Blueprints
+    // ===============================================================
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['userId', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'title', 'lastMessage', 'createdAt', 'updatedAt']) &&
+        data.userId is string &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.createdAt is timestamp &&
+        (!('title' in data) || (data.title is string && data.title.size() <= 120)) &&
+        (!('lastMessage' in data) || (data.lastMessage is string && data.lastMessage.size() <= 160)) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidMessage(data, conversationId) {
+      return data.keys().hasAll(['conversationId', 'userId', 'role', 'content', 'createdAt']) &&
+        data.keys().hasOnly(['conversationId', 'userId', 'role', 'content', 'createdAt']) &&
+        data.conversationId is string &&
+        isValidId(data.conversationId) &&
+        data.conversationId == conversationId &&
+        data.userId is string &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.role in ['user', 'assistant'] &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 5000 &&
+        data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
     // ===============================================================
 
     match /conversations/{conversationId} {
-      allow read: if isOwner(resource.data.userId) || isAdmin();
-      allow create: if isAuthenticated() && isValidConversation(request.resource.data) && (isOwner(request.resource.data.userId) || isAdmin());
-      allow update: if isOwner(resource.data.userId) && isValidConversation(request.resource.data) && request.resource.data.userId == resource.data.userId;
-      allow delete: if isOwner(resource.data.userId) || isAdmin();
+      allow get: if isSignedIn() && isValidId(conversationId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        incoming().createdAt == request.time &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+
+      allow update: if isVerifiedUser() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        isOwner(existing().userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessage', 'updatedAt']) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+
+      allow delete: if isVerifiedUser() && isValidId(conversationId) && isOwner(existing().userId);
 
       match /messages/{messageId} {
-        allow read: if isOwner(get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId) || isAdmin();
-        allow create: if isAuthenticated() && isValidMessage(request.resource.data) && (isOwner(get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId) || isAdmin());
-      }
-    }
+        allow get: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isParentConversationOwner(conversationId);
 
-    // Default deny
-    match /{document=**} {
-      allow read, write: if false;
+        allow list: if isSignedIn() &&
+          isParentConversationOwner(conversationId);
+
+        allow create: if isVerifiedUser() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming(), conversationId) &&
+          incoming().createdAt == request.time &&
+          isParentConversationOwner(conversationId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isParentConversationOwner(conversationId);
+      }
     }
   }
 }

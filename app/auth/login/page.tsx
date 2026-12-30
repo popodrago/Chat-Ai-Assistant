@@ -27,9 +27,13 @@ export default function Page() {
     } catch (error: any) {
       if (error.code === 'auth/unauthorized-domain') {
         const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-        setError(`Domain not authorized. Please add '${currentHost}' to your Authorized Domains in the Firebase Console (Authentication > Settings).`);
+        const projectId = auth.app.options.projectId || 'your Firebase project';
+        setError(
+          `Domain '${currentHost}' is not authorized in Firebase project '${projectId}'. Add it under Authentication > Settings > Authorized domains (without https:// or trailing slash).`
+        );
       } else {
-        setError(error instanceof Error ? error.message : "An error occurred during login");
+        const codePrefix = error?.code ? `[${error.code}] ` : '';
+        setError(`${codePrefix}${error instanceof Error ? error.message : "An error occurred during login"}`);
       }
     } finally {
       setIsLoading(false);
