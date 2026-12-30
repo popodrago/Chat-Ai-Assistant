@@ -26,7 +26,8 @@ export default function Page() {
       router.push("/chat");
     } catch (error: any) {
       if (error.code === 'auth/unauthorized-domain') {
-        setError("Domain not authorized. Please add 'popodrago.github.io' to your Authorized Domains in the Firebase Console (Authentication > Settings).");
+        const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(`Domain not authorized. Please add '${currentHost}' to your Authorized Domains in the Firebase Console (Authentication > Settings).`);
       } else {
         setError(error instanceof Error ? error.message : "An error occurred during login");
       }

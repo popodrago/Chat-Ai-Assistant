@@ -1,9 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  output: 'export', // Required for GitHub Pages
-  // Set basePath to your repository name
-  basePath: '/Chat-Ai-Assistant', 
-  trailingSlash: true, // Recommended for GitHub Pages to handle routes correctly
+  output: 'standalone',
   typescript: {
     ignoreBuildErrors: true,
   },

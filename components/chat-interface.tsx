@@ -4,7 +4,6 @@ import { useState, useEffect, useRef } from 'react';
 import { db, collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, Timestamp, handleFirestoreError, OperationType } from '@/firebase';
 import { Button } from '@/components/ui/button';
 import MessageBubble from './message-bubble';
-import { GoogleGenAI } from "@google/genai";
 
 interface Message {
   id: string;
@@ -12,11 +11,6 @@ interface Message {
   role: 'user' | 'assistant';
   created_at: string;
 }
-
-const SYSTEM_PROMPT = `You are a helpful AI assistant. You provide clear, concise, and accurate responses to user queries. 
-You are knowledgeable about a wide range of topics and you explain things in an easy to understand way.
-You are honest about the limits of your knowledge and ask for clarification when needed.
-You maintain a friendly and professional tone throughout the conversation.`;
 
 export default function ChatInterface({
   userId,
@@ -28,12 +22,8 @@ export default function ChatInterface({
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-
-  // Initialize Gemini AI
-  const ai = new GoogleGenAI({ 
-    apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY || '' 
-  });
 
   // Fetch conversation history in real-time
   useEffect(() => {
@@ -69,9 +59,10 @@ export default function ChatInterface({
   const handleSendMessage = async () => {
     if (!input.trim() || !initialConversationId || loading) return;
 
-    const userMessage = input;
+    const userMessage = input.trim().slice(0, 5000);
     const path = `conversations/${initialConversationId}/messages`;
     setInput('');
+    setError(null);
     setLoading(true);
 
     try {
@@ -83,30 +74,44 @@ export default function ChatInterface({
         role: 'user',
         createdAt: serverTimestamp(),
       });
+    } catch (err) {
+      setLoading(false);
+      handleFirestoreError(err, OperationType.WRITE, path);
+      return;
+    }
 
-      // 2. Generate AI response using Gemini directly on the client
-      const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: userMessage,
-        config: {
-          systemInstruction: SYSTEM_PROMPT,
-        }
+    try {
+      // 2. Generate AI response via server-side API route
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: userMessage }),
       });
 
-      const aiResponse = response.text;
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data?.error || 'Failed to generate AI response.');
+        return;
+      }
+
+      const aiResponse = typeof data?.reply === 'string' ? data.reply.slice(0, 5000) : '';
 
       if (aiResponse) {
         // 3. Save AI response to Firestore
-        await addDoc(collection(db, 'conversations', initialConversationId, 'messages'), {
-          conversationId: initialConversationId,
-          userId,
-          content: aiResponse,
-          role: 'assistant',
-          createdAt: serverTimestamp(),
-        });
+        try {
+          await addDoc(collection(db, 'conversations', initialConversationId, 'messages'), {
+            conversationId: initialConversationId,
+            userId,
+            content: aiResponse,
+            role: 'assistant',
+            createdAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, path);
+        }
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reach the AI service.');
     } finally {
       setLoading(false);
     }
@@ -147,6 +152,9 @@ export default function ChatInterface({
       {/* Input Area */}
       <div className="border-t border-border bg-background/80 backdrop-blur-sm px-6 py-4">
         <div className="max-w-2xl mx-auto">
+          {error && (
+            <p className="text-sm text-destructive mb-2">{error}</p>
+          )}
           <div className="flex gap-3">
             <input
               type="text"
@@ -154,6 +162,7 @@ export default function ChatInterface({
               onChange={(e) => setInput(e.target.value)}
               onKeyPress={(e) => e.key === 'Enter' && handleSendMessage()}
               placeholder="Message AI Assistant..."
+              maxLength={5000}
               disabled={loading}
               className="flex-1 px-4 py-3 bg-muted text-foreground placeholder-muted-foreground rounded-lg border border-border focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent disabled:opacity-50 transition-all"
             />
