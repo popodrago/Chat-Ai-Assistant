@@ -2,39 +2,86 @@
   "entities": {
     "Conversation": {
       "title": "Conversation",
-      "description": "A chat conversation thread",
+      "description": "A persistent AI chat conversation thread owned by a user",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "lastMessage": { "type": "string" }
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Conversation title displayed in the sidebar"
+        },
+        "lastMessage": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Short preview of the most recent message"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was last updated"
+        }
       },
       "required": ["userId", "createdAt"]
     },
     "Message": {
       "title": "Message",
-      "description": "A single message in a conversation",
+      "description": "A single message within a conversation thread",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "conversationId": { "type": "string" },
-        "userId": { "type": "string" },
-        "role": { "type": "string", "enum": ["user", "assistant"] },
-        "content": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent conversation document ID"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Sender role"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 5000,
+          "description": "Message text content"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created"
+        }
       },
       "required": ["conversationId", "userId", "role", "content", "createdAt"]
     }
   },
   "firestore": {
     "/conversations/{conversationId}": {
-      "schema": "Conversation",
-      "description": "User chat conversations"
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned chat conversation threads"
     },
     "/conversations/{conversationId}/messages/{messageId}": {
-      "schema": "Message",
-      "description": "Messages within a conversation"
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a conversation thread"
     }
   }
 }

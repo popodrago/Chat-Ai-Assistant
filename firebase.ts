@@ -1,17 +1,32 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, User } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from './firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
-// Initialize Firestore with long polling to prevent "Disconnecting idle stream" errors
-// in environments with aggressive proxy timeouts.
-export const db = initializeFirestore(app, {
-  experimentalForceLongPolling: true,
-  experimentalAutoDetectLongPolling: false, // Explicitly disable auto-detection to force long polling
-}, firebaseConfig.firestoreDatabaseId);
+// Initialize Firestore with long polling in the browser to prevent idle stream
+// timeouts in proxied environments; avoid opening custom streams during SSR.
+function createDb() {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          experimentalAutoDetectLongPolling: false,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
+export const db = createDb();
 
 export const googleProvider = new GoogleAuthProvider();
 
@@ -23,12 +38,16 @@ export {
   collection, 
   doc, 
   addDoc, 
+  updateDoc,
+  deleteDoc,
   getDoc, 
   getDocs, 
   query, 
   where, 
   orderBy, 
+  limit,
   onSnapshot, 
+  writeBatch,
   serverTimestamp,
   Timestamp
 } from 'firebase/firestore';
@@ -95,6 +114,8 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+if (typeof window !== 'undefined') {
+  testConnection();
+}
 
 export type { User };

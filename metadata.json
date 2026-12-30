@@ -1,5 +1,6 @@
 {
   "name": "Chat AI Assistant",
   "description": "A powerful AI chat assistant built with Next.js, Supabase, and Gemini AI.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
