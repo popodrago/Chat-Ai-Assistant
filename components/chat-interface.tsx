@@ -239,12 +239,33 @@ export default function ChatInterface({
           streamError =
             'AI chat requires a server runtime for /api/chat. Static hosting like GitHub Pages cannot run server API routes.';
         } else {
-          streamError = data?.error || 'Failed to generate AI response.';
+          streamError =
+            data?.error || `Failed to generate AI response (HTTP ${res.status}).`;
         }
         await drainPromise;
         setError(streamError);
         return;
       }
+
+      const processSseChunk = (rawBlock: string) => {
+        const lines = rawBlock.split('\n');
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const rawJson = line.slice(5).trim();
+          if (!rawJson) continue;
+
+          try {
+            const payload = JSON.parse(rawJson);
+            if (typeof payload.text === 'string' && payload.text.length > 0) {
+              fullText += payload.text;
+            } else if (typeof payload.error === 'string' && payload.error) {
+              streamError = payload.error;
+            }
+          } catch {
+            // Ignore malformed partial chunk
+          }
+        }
+      };
 
       if (contentType.includes('text/event-stream') && res.body) {
         const reader = res.body.getReader();
@@ -255,34 +276,52 @@ export default function ChatInterface({
           const { value, done } = await reader.read();
           if (done) break;
 
-          sseBuffer += decoder.decode(value, { stream: true });
+          sseBuffer = (sseBuffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
           const parts = sseBuffer.split('\n\n');
           sseBuffer = parts.pop() || '';
 
           for (const part of parts) {
-            const line = part
-              .split('\n')
-              .find((l) => l.startsWith('data:'));
-            if (!line) continue;
-            const rawJson = line.slice(5).trim();
-            if (!rawJson) continue;
-
-            try {
-              const payload = JSON.parse(rawJson);
-              if (typeof payload.text === 'string' && payload.text.length > 0) {
-                fullText += payload.text;
-              } else if (typeof payload.error === 'string' && payload.error) {
-                streamError = payload.error;
-              }
-            } catch {
-              // Ignore malformed partial chunk
-            }
+            processSseChunk(part);
           }
+        }
+
+        // Flush any remaining trailing event after the stream closes
+        const trailing = (sseBuffer + decoder.decode()).replace(/\r\n/g, '\n').trim();
+        if (trailing) {
+          processSseChunk(trailing);
         }
       } else {
         const data = contentType.includes('application/json') ? await res.json() : null;
         if (typeof data?.reply === 'string') {
           fullText = data.reply;
+        }
+      }
+
+      // If a proxy stripped/buffered the SSE body and returned no text or error,
+      // automatically retry once in standard JSON mode (still animated smoothly).
+      if (!fullText.trim() && !streamError && !controller.signal.aborted) {
+        const fallbackRes = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: userMessage,
+            history: priorHistory,
+            stream: false,
+          }),
+          signal: controller.signal,
+        });
+        const fallbackType = fallbackRes.headers.get('content-type') || '';
+        const fallbackData = fallbackType.includes('application/json')
+          ? await fallbackRes.json()
+          : null;
+        if (!fallbackRes.ok) {
+          streamError =
+            fallbackData?.error ||
+            `Failed to generate AI response (HTTP ${fallbackRes.status}).`;
+        } else if (typeof fallbackData?.reply === 'string' && fallbackData.reply.trim()) {
+          fullText = fallbackData.reply;
+        } else {
+          streamError = 'No response was returned by the AI service. Please try again.';
         }
       }
 

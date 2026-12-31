@@ -1,6 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
 const SYSTEM_PROMPT = `You are a helpful AI assistant. You provide clear, concise, and accurate responses to user queries.
 You are knowledgeable about a wide range of topics and you explain things in an easy to understand way.
 You are honest about the limits of your knowledge and ask for clarification when needed.
@@ -9,11 +12,19 @@ Write in plain text without raw Markdown symbols such as **, ##, backticks, or M
 
 const MAX_HISTORY_TURNS = 20;
 const MAX_MESSAGE_LENGTH = 5000;
+const MODELS_TO_TRY = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
 
 interface HistoryEntry {
   role: 'user' | 'assistant';
   content: string;
 }
+
+type InteractionInput =
+  | string
+  | Array<
+      | { type: 'user_input'; content: Array<{ type: 'text'; text: string }> }
+      | { type: 'model_output'; content: Array<{ type: 'text'; text: string }> }
+    >;
 
 function getGeminiClient() {
   return new GoogleGenAI({
@@ -40,20 +51,92 @@ function sanitizeHistory(raw: unknown): HistoryEntry[] {
     }));
 }
 
+function isRetryableError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  return (
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('temporarily unavailable') ||
+    msg.includes('timeout') ||
+    msg.includes('rate limit')
+  );
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function createStreamWithRetry(ai: GoogleGenAI, input: InteractionInput) {
+  let lastError: unknown;
+  for (let i = 0; i < MODELS_TO_TRY.length; i++) {
+    const model = MODELS_TO_TRY[i];
+    try {
+      return await ai.interactions.create({
+        model,
+        input,
+        system_instruction: SYSTEM_PROMPT,
+        stream: true,
+        store: false,
+      });
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableError(err) || i === MODELS_TO_TRY.length - 1) {
+        throw err;
+      }
+      await delay(400);
+    }
+  }
+  throw lastError;
+}
+
+async function createReplyWithRetry(ai: GoogleGenAI, input: InteractionInput): Promise<string> {
+  let lastError: unknown;
+  for (let i = 0; i < MODELS_TO_TRY.length; i++) {
+    const model = MODELS_TO_TRY[i];
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        input,
+        system_instruction: SYSTEM_PROMPT,
+        store: false,
+      });
+      return interaction.output_text ?? '';
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableError(err) || i === MODELS_TO_TRY.length - 1) {
+        throw err;
+      }
+      await delay(400);
+    }
+  }
+  throw lastError;
+}
+
 export async function POST(req: Request) {
   try {
     if (!process.env.GEMINI_API_KEY) {
       return NextResponse.json(
         {
           error:
-            'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to enable AI responses.',
+            'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets and republish if running on a shared link.',
         },
         { status: 500 }
       );
     }
 
-    const body = await req.json();
+    let body: { message?: unknown; history?: unknown; stream?: unknown };
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+    }
+
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
+    const wantsStream = body?.stream !== false;
 
     if (!message) {
       return NextResponse.json({ error: 'Message is required.' }, { status: 400 });
@@ -69,7 +152,7 @@ export async function POST(req: Request) {
     const history = sanitizeHistory(body?.history);
     const ai = getGeminiClient();
 
-    const input =
+    const input: InteractionInput =
       history.length > 0
         ? [
             ...history.map((entry) =>
@@ -90,13 +173,13 @@ export async function POST(req: Request) {
           ]
         : message;
 
-    const geminiStream = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input,
-      system_instruction: SYSTEM_PROMPT,
-      stream: true,
-      store: false,
-    });
+    // Non-streaming JSON fallback for proxies/hosts that buffer or strip SSE
+    if (!wantsStream) {
+      const reply = await createReplyWithRetry(ai, input);
+      return NextResponse.json({ reply });
+    }
+
+    const geminiStream = await createStreamWithRetry(ai, input);
 
     const encoder = new TextEncoder();
     const readable = new ReadableStream({
@@ -140,6 +223,7 @@ export async function POST(req: Request) {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
       },
     });
   } catch (error: unknown) {
