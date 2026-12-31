@@ -3,14 +3,13 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { auth, onAuthStateChanged } from '@/firebase';
+import { MindaLogo } from '@/components/minda-logo';
 
 export default function Home() {
   const router = useRouter();
 
   useEffect(() => {
-    console.log("Home page mounted, checking auth state...");
     const unsubscribe = onAuthStateChanged(auth, (user) => {
-      console.log("Auth state changed:", user ? "User logged in" : "No user");
       if (user) {
         router.push('/chat');
       } else {
@@ -22,11 +21,10 @@ export default function Home() {
   }, [router]);
 
   return (
-    <div className="flex items-center justify-center h-screen bg-background">
+    <div className="flex items-center justify-center h-screen bg-[#141413] text-[#eceae4]">
       <div className="flex flex-col items-center gap-4">
-        <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-        <p className="text-foreground font-medium">Initializing Assistant...</p>
-        <p className="text-xs text-muted-foreground">If this screen persists, please check the browser console for errors.</p>
+        <MindaLogo size={40} title="Minda" className="animate-pulse" />
+        <p className="font-serif text-lg tracking-tight text-[#eceae4]">Minda</p>
       </div>
     </div>
   );

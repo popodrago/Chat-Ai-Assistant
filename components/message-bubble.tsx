@@ -1,6 +1,10 @@
 'use client';
 
-import { stripMarkdown } from '@/lib/strip-markdown';
+import { memo } from 'react';
+import { FileText } from 'lucide-react';
+import { MindaLogo } from '@/components/minda-logo';
+import MarkdownContent from '@/components/markdown-content';
+import { parseAttachmentPrefix } from '@/lib/attachments';
 
 interface Message {
   id: string;
@@ -9,7 +13,7 @@ interface Message {
   created_at: string;
 }
 
-export default function MessageBubble({
+const MessageBubble = memo(function MessageBubble({
   message,
   isStreaming = false,
 }: {
@@ -17,45 +21,62 @@ export default function MessageBubble({
   isStreaming?: boolean;
 }) {
   const isUser = message.role === 'user';
-  const displayContent = isUser ? message.content : stripMarkdown(message.content);
+  const formattedTime = new Date(message.created_at).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (isUser) {
+    const { fileNames, body } = parseAttachmentPrefix(message.content);
+    return (
+      <div className="flex flex-col items-end gap-1.5">
+        <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl bg-[#2b2a27] border border-white/[0.06] px-4 py-3 text-[#f2f0eb] space-y-2">
+          {fileNames.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#c9c4b8]">
+              {fileNames.map((name, idx) => (
+                <span key={`${name}-${idx}`} className="inline-flex items-center gap-1.5">
+                  <FileText className="w-3.5 h-3.5 text-[#c96d46] shrink-0" />
+                  <span className="truncate max-w-[200px]">{name}</span>
+                  {idx < fileNames.length - 1 && (
+                    <span aria-hidden="true" className="text-[#7c786f]">
+                      ·
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+          {body && (
+            <p className="text-[15px] leading-[1.6] break-words whitespace-pre-wrap">
+              {body}
+            </p>
+          )}
+        </div>
+        <span className="text-[11px] text-[#7c786f] tabular-nums px-1">
+          {formattedTime}
+        </span>
+      </div>
+    );
+  }
 
   return (
-    <div className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
-      {!isUser && (
-        <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center flex-shrink-0">
-          <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
-            <path d="M10.5 1.5H5.75A2.25 2.25 0 003.5 3.75v12.5A2.25 2.25 0 005.75 18.5h8.5a2.25 2.25 0 002.25-2.25V10" />
-            <path d="M10 5h5m-5 4h5m-5 4h3" strokeWidth={1.5} stroke="currentColor" fill="none" />
-          </svg>
-        </div>
-      )}
-      <div className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-        <div
-          className={`max-w-xs lg:max-w-md px-4 py-3 rounded-2xl ${
-            isUser
-              ? 'bg-primary text-primary-foreground rounded-tr-none'
-              : 'bg-muted text-foreground rounded-tl-none'
+    <div className="flex items-start gap-3.5 justify-start">
+      <div className="mt-1 shrink-0">
+        <MindaLogo size={20} />
+      </div>
+      <div className="flex-1 min-w-0">
+        <MarkdownContent content={message.content} isStreaming={isStreaming} />
+        <p
+          className={`text-[11px] text-[#7c786f] tabular-nums mt-2 h-4 transition-opacity duration-200 ${
+            isStreaming ? 'opacity-0 pointer-events-none select-none' : 'opacity-100'
           }`}
+          aria-hidden={isStreaming}
         >
-          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
-            {displayContent}
-            {isStreaming && (
-              <span
-                aria-hidden="true"
-                className="inline-block w-1.5 h-4 ml-0.5 align-middle bg-foreground/70 animate-pulse rounded-[1px]"
-              />
-            )}
-          </p>
-        </div>
-        {!isStreaming && (
-          <p className="text-xs text-muted-foreground mt-2 px-1">
-            {new Date(message.created_at).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            })}
-          </p>
-        )}
+          Minda · {formattedTime}
+        </p>
       </div>
     </div>
   );
-}
+});
+
+export default MessageBubble;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   db,
   collection,
@@ -12,12 +12,18 @@ import {
   writeBatch,
   serverTimestamp,
   Timestamp,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
 } from '@/firebase';
-import { Button } from '@/components/ui/button';
-import { stripMarkdown } from '@/lib/strip-markdown';
+import { MindaLogo } from '@/components/minda-logo';
 import MessageBubble from './message-bubble';
+import ChatComposer from './chat-composer';
+import {
+  ChatAttachment,
+  formatMessageWithAttachmentNames,
+  serializeAttachmentsForApi,
+} from '@/lib/attachments';
+import { PanelLeftOpen } from 'lucide-react';
 
 const MESSAGE_MAX_LENGTH = 5000;
 const TITLE_MAX_LENGTH = 120;
@@ -32,23 +38,49 @@ interface Message {
   created_at: string;
 }
 
+export interface PendingPromptPayload {
+  conversationId: string;
+  text: string;
+  attachments: ChatAttachment[];
+}
+
 export default function ChatInterface({
   userId,
+  userFirstName,
   conversationId,
+  initialPrompt,
+  onInitialPromptConsumed,
+  sidebarOpen,
+  onOpenSidebar,
 }: {
   userId: string;
+  userFirstName: string;
   conversationId: string;
+  initialPrompt?: PendingPromptPayload | null;
+  onInitialPromptConsumed?: () => void;
+  sidebarOpen: boolean;
+  onOpenSidebar: () => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
-  const [loadingMessages, setLoadingMessages] = useState(true);
-  const [conversationTitle, setConversationTitle] = useState('AI Assistant');
+  const [loadingMessages, setLoadingMessages] = useState(!initialPrompt);
+  const [conversationTitle, setConversationTitle] = useState('New Conversation');
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [loading, setLoading] = useState(false);
-  const [streamingContent, setStreamingContent] = useState('');
+  const [activeReply, setActiveReply] = useState<{
+    id: string;
+    content: string;
+    created_at: string;
+    streaming: boolean;
+  } | null>(null);
+  const [conversationMissing, setConversationMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sentInitialPromptRef = useRef(false);
+  const lastRenderedCountRef = useRef(0);
+  const lastRenderedTailLengthRef = useRef(0);
 
   // Cancel any active stream or reveal timer on unmount / conversation switch
   useEffect(() => {
@@ -70,16 +102,24 @@ export default function ChatInterface({
       doc(db, 'conversations', conversationId),
       (snapshot) => {
         if (snapshot.exists()) {
+          setConversationMissing(false);
           const data = snapshot.data();
           if (typeof data.title === 'string' && data.title.trim()) {
             setConversationTitle(data.title.trim());
           } else {
-            setConversationTitle('AI Assistant');
+            setConversationTitle('New Conversation');
           }
+        } else {
+          setConversationMissing(true);
+          setConversationTitle('Conversation not found');
+          setError(
+            'This conversation no longer exists. Select another thread or start a new chat.'
+          );
         }
       },
       (err) => {
-        handleFirestoreError(err, OperationType.GET, convPath);
+        const details = logFirestoreError(err, OperationType.GET, convPath);
+        setError(`Unable to load conversation details: ${details}`);
       }
     );
 
@@ -90,10 +130,14 @@ export default function ChatInterface({
   useEffect(() => {
     if (!userId || !conversationId) return;
 
-    setLoadingMessages(true);
+    if (!initialPrompt) {
+      setLoadingMessages(true);
+    }
     setMessages([]);
-    setStreamingContent('');
+    setActiveReply(null);
     setError(null);
+    lastRenderedCountRef.current = 0;
+    lastRenderedTailLengthRef.current = 0;
 
     const path = `conversations/${conversationId}/messages`;
     const messagesRef = collection(db, 'conversations', conversationId, 'messages');
@@ -119,17 +163,53 @@ export default function ChatInterface({
       },
       (err) => {
         setLoadingMessages(false);
-        handleFirestoreError(err, OperationType.LIST, path);
+        const details = logFirestoreError(err, OperationType.LIST, path);
+        setError(`Unable to load messages: ${details}`);
       }
     );
 
     return () => unsubscribe();
-  }, [userId, conversationId]);
+  }, [userId, conversationId, initialPrompt]);
 
-  // Scroll down smoothly as messages and streamed words appear
+  // Clear local activeReply once Firestore snapshot delivers the exact same message ID
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, streamingContent, loading]);
+    if (!activeReply || activeReply.streaming) return;
+    if (messages.some((m) => m.id === activeReply.id)) {
+      setActiveReply(null);
+    }
+  }, [messages, activeReply]);
+
+  const displayMessages = useMemo(() => {
+    if (!activeReply || !activeReply.content) return messages;
+    if (messages.some((m) => m.id === activeReply.id)) return messages;
+    return [
+      ...messages,
+      {
+        id: activeReply.id,
+        role: 'assistant' as const,
+        content: activeReply.content,
+        created_at: activeReply.created_at,
+      },
+    ];
+  }, [messages, activeReply]);
+
+  // Scroll only when a new message is added or streaming text actually grows
+  useEffect(() => {
+    const count = displayMessages.length;
+    const tailLen = count > 0 ? displayMessages[count - 1].content.length : 0;
+    const grew =
+      count > lastRenderedCountRef.current ||
+      (activeReply?.streaming && tailLen > lastRenderedTailLengthRef.current);
+
+    if (grew) {
+      messagesEndRef.current?.scrollIntoView({
+        behavior: activeReply?.streaming ? 'auto' : 'smooth',
+      });
+    }
+
+    lastRenderedCountRef.current = count;
+    lastRenderedTailLengthRef.current = tailLen;
+  }, [displayMessages, activeReply?.streaming]);
 
   const stopRevealTimer = () => {
     if (revealTimerRef.current) {
@@ -138,132 +218,198 @@ export default function ChatInterface({
     }
   };
 
-  const handleSendMessage = async () => {
-    if (!input.trim() || !conversationId || loading) return;
-
-    const userMessage = input.trim().slice(0, MESSAGE_MAX_LENGTH);
-    const priorHistory = messages.slice(-HISTORY_CONTEXT_COUNT).map((msg) => ({
-      role: msg.role,
-      content: msg.content,
-    }));
-    const isFirstMessage = messages.length === 0;
-    const path = `conversations/${conversationId}/messages`;
-
-    setInput('');
-    setError(null);
-    setStreamingContent('');
-    setLoading(true);
-
-    try {
-      // 1. Atomically save user message and update conversation metadata
-      const batch = writeBatch(db);
-      const userMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
-      batch.set(userMessageRef, {
-        conversationId,
-        userId,
-        content: userMessage,
-        role: 'user',
-        createdAt: serverTimestamp(),
-      });
-
-      const conversationUpdate: {
-        lastMessage: string;
-        updatedAt: ReturnType<typeof serverTimestamp>;
-        title?: string;
-      } = {
-        lastMessage: userMessage.slice(0, LAST_MESSAGE_MAX_LENGTH),
-        updatedAt: serverTimestamp(),
-      };
-      if (isFirstMessage) {
-        conversationUpdate.title = userMessage.slice(0, TITLE_MAX_LENGTH);
-      }
-
-      batch.update(doc(db, 'conversations', conversationId), conversationUpdate);
-      await batch.commit();
-    } catch (err) {
-      setLoading(false);
-      handleFirestoreError(err, OperationType.WRITE, path);
-      return;
-    }
-
-    // 2. Stream AI response with a smooth live typing flow
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    let fullText = '';
-    let displayedLength = 0;
-    let streamDone = false;
-    let streamError: string | null = null;
-
-    const waitForRevealDrain = () =>
-      new Promise<void>((resolve) => {
-        stopRevealTimer();
-        revealTimerRef.current = setInterval(() => {
-          if (controller.signal.aborted) {
-            stopRevealTimer();
-            resolve();
-            return;
-          }
-
-          const remaining = fullText.length - displayedLength;
-          if (remaining > 0) {
-            // Pace output like natural live typing, speeding up gently if far behind
-            const step =
-              remaining > 180 ? 8 : remaining > 80 ? 4 : remaining > 30 ? 2 : 1;
-            displayedLength = Math.min(fullText.length, displayedLength + step);
-            setStreamingContent(fullText.slice(0, displayedLength));
-          } else if (streamDone) {
-            stopRevealTimer();
-            resolve();
-          }
-        }, 20);
-      });
-
-    const drainPromise = waitForRevealDrain();
-
-    try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: userMessage, history: priorHistory }),
-        signal: controller.signal,
-      });
-
-      const contentType = res.headers.get('content-type') || '';
-
-      if (!res.ok) {
-        streamDone = true;
-        const data = contentType.includes('application/json') ? await res.json() : null;
-        if (res.status === 404 && !data) {
-          streamError =
-            'AI chat requires a server runtime for /api/chat. Static hosting like GitHub Pages cannot run server API routes.';
-        } else {
-          streamError = data?.error || 'Failed to generate AI response.';
-        }
-        await drainPromise;
-        setError(streamError);
+  const sendMessage = useCallback(
+    async (
+      rawText: string,
+      selectedAttachments: ChatAttachment[],
+      forceFirstMessage = false
+    ) => {
+      const userMessage = rawText.trim().slice(0, MESSAGE_MAX_LENGTH);
+      if (
+        (!userMessage && selectedAttachments.length === 0) ||
+        !conversationId ||
+        loading ||
+        conversationMissing
+      ) {
         return;
       }
 
-      if (contentType.includes('text/event-stream') && res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let sseBuffer = '';
+      const persistedUserContent = formatMessageWithAttachmentNames(
+        userMessage,
+        selectedAttachments
+      ).slice(0, MESSAGE_MAX_LENGTH);
+      const apiAttachments = serializeAttachmentsForApi(selectedAttachments);
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
+      const priorHistory = messages.slice(-HISTORY_CONTEXT_COUNT).map((msg) => ({
+        role: msg.role,
+        content: msg.content,
+      }));
+      const isFirstMessage = forceFirstMessage || messages.length === 0;
+      const path = `conversations/${conversationId}/messages`;
 
-          sseBuffer += decoder.decode(value, { stream: true });
-          const parts = sseBuffer.split('\n\n');
-          sseBuffer = parts.pop() || '';
+      setInput('');
+      setAttachments([]);
+      setError(null);
+      setActiveReply(null);
+      setLoading(true);
 
-          for (const part of parts) {
-            const line = part
-              .split('\n')
-              .find((l) => l.startsWith('data:'));
-            if (!line) continue;
+      try {
+        // 1. Atomically save user message and update conversation metadata
+        const batch = writeBatch(db);
+        const userMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
+        batch.set(userMessageRef, {
+          conversationId,
+          userId,
+          content: persistedUserContent,
+          role: 'user',
+          createdAt: serverTimestamp(),
+        });
+
+        const titleSource =
+          userMessage ||
+          (selectedAttachments.length > 0
+            ? selectedAttachments[0].name
+            : 'New Conversation');
+
+        const conversationUpdate: {
+          lastMessage: string;
+          updatedAt: ReturnType<typeof serverTimestamp>;
+          title?: string;
+        } = {
+          lastMessage: persistedUserContent.slice(0, LAST_MESSAGE_MAX_LENGTH),
+          updatedAt: serverTimestamp(),
+        };
+        if (isFirstMessage) {
+          conversationUpdate.title = titleSource.slice(0, TITLE_MAX_LENGTH);
+        }
+
+        batch.update(doc(db, 'conversations', conversationId), conversationUpdate);
+        await batch.commit();
+      } catch (err) {
+        setLoading(false);
+        const details = logFirestoreError(err, OperationType.WRITE, path);
+        setError(`Failed to save message: ${details}`);
+        return;
+      }
+
+      // 2. Stream rich Markdown AI response with a smooth live typing cadence
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      // Pre-allocate the exact Firestore document ID so streaming and persisted nodes share one stable React key
+      const aiMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
+      const replyId = aiMessageRef.id;
+      const replyCreatedAt = new Date().toISOString();
+
+      let fullText = '';
+      let displayedLength = 0;
+      let streamDone = false;
+      let streamError: string | null = null;
+
+      const waitForRevealDrain = () =>
+        new Promise<void>((resolve) => {
+          stopRevealTimer();
+          revealTimerRef.current = setInterval(() => {
+            if (controller.signal.aborted) {
+              stopRevealTimer();
+              resolve();
+              return;
+            }
+
+            const remaining = fullText.length - displayedLength;
+            if (remaining > 0) {
+              const step =
+                remaining > 220 ? 18 : remaining > 90 ? 10 : remaining > 30 ? 5 : 3;
+              displayedLength = Math.min(fullText.length, displayedLength + step);
+              setActiveReply({
+                id: replyId,
+                content: fullText.slice(0, displayedLength),
+                created_at: replyCreatedAt,
+                streaming: true,
+              });
+            } else if (streamDone) {
+              stopRevealTimer();
+              resolve();
+            }
+          }, 35);
+        });
+
+      const drainPromise = waitForRevealDrain();
+
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: userMessage,
+            history: priorHistory,
+            attachments: apiAttachments,
+          }),
+          signal: controller.signal,
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        let handledByRetry = false;
+
+        if (!res.ok) {
+          const isTransientGateway =
+            res.status === 502 || res.status === 503 || res.status === 504;
+
+          if (isTransientGateway && !controller.signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            if (controller.signal.aborted) return;
+
+            const retryRes = await fetch('/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: userMessage,
+                history: priorHistory,
+                attachments: apiAttachments,
+                stream: false,
+              }),
+              signal: controller.signal,
+            });
+            const retryType = retryRes.headers.get('content-type') || '';
+            const retryData = retryType.includes('application/json')
+              ? await retryRes.json()
+              : null;
+
+            if (retryRes.ok && typeof retryData?.reply === 'string' && retryData.reply.trim()) {
+              fullText = retryData.reply;
+              handledByRetry = true;
+            } else {
+              streamDone = true;
+              streamError =
+                retryData?.error ||
+                `Failed to generate AI response (HTTP ${retryRes.status}).`;
+              await drainPromise;
+              setError(streamError);
+              return;
+            }
+          } else {
+            streamDone = true;
+            const data = contentType.includes('application/json') ? await res.json() : null;
+            if ((res.status === 404 || res.status === 405) && !data) {
+              streamError =
+                'Minda chat requires a server runtime for POST /api/chat (HTTP ' +
+                res.status +
+                '). Deploy to Vercel or use the published app.';
+            } else {
+              streamError =
+                data?.error || `Failed to generate AI response (HTTP ${res.status}).`;
+            }
+            await drainPromise;
+            setError(streamError);
+            return;
+          }
+        }
+
+        const processSseChunk = (rawBlock: string) => {
+          const lines = rawBlock.split('\n');
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
             const rawJson = line.slice(5).trim();
             if (!rawJson) continue;
 
@@ -278,164 +424,276 @@ export default function ChatInterface({
               // Ignore malformed partial chunk
             }
           }
+        };
+
+        if (!handledByRetry && contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let sseBuffer = '';
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+
+            sseBuffer = (sseBuffer + decoder.decode(value, { stream: true })).replace(
+              /\r\n/g,
+              '\n'
+            );
+            const parts = sseBuffer.split('\n\n');
+            sseBuffer = parts.pop() || '';
+
+            for (const part of parts) {
+              processSseChunk(part);
+            }
+          }
+
+          const trailing = (sseBuffer + decoder.decode()).replace(/\r\n/g, '\n').trim();
+          if (trailing) {
+            processSseChunk(trailing);
+          }
+        } else if (!handledByRetry) {
+          const data = contentType.includes('application/json') ? await res.json() : null;
+          if (typeof data?.reply === 'string') {
+            fullText = data.reply;
+          }
         }
-      } else {
-        const data = contentType.includes('application/json') ? await res.json() : null;
-        if (typeof data?.reply === 'string') {
-          fullText = data.reply;
-        }
-      }
 
-      streamDone = true;
-      await drainPromise;
-
-      if (controller.signal.aborted) {
-        return;
-      }
-
-      if (streamError) {
-        setError(streamError);
-      }
-
-      const cleanedReply = stripMarkdown(fullText).trim().slice(0, MESSAGE_MAX_LENGTH);
-
-      if (cleanedReply) {
-        // 3. Persist the final assistant message once to Firestore
-        try {
-          const replyBatch = writeBatch(db);
-          const aiMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
-          replyBatch.set(aiMessageRef, {
-            conversationId,
-            userId,
-            content: cleanedReply,
-            role: 'assistant',
-            createdAt: serverTimestamp(),
+        if (!fullText.trim() && !streamError && !controller.signal.aborted) {
+          const fallbackRes = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: userMessage,
+              history: priorHistory,
+              attachments: apiAttachments,
+              stream: false,
+            }),
+            signal: controller.signal,
           });
-          replyBatch.update(doc(db, 'conversations', conversationId), {
-            lastMessage: cleanedReply.slice(0, LAST_MESSAGE_MAX_LENGTH),
-            updatedAt: serverTimestamp(),
+          const fallbackType = fallbackRes.headers.get('content-type') || '';
+          const fallbackData = fallbackType.includes('application/json')
+            ? await fallbackRes.json()
+            : null;
+          if (!fallbackRes.ok) {
+            streamError =
+              fallbackData?.error ||
+              `Failed to generate AI response (HTTP ${fallbackRes.status}).`;
+          } else if (typeof fallbackData?.reply === 'string' && fallbackData.reply.trim()) {
+            fullText = fallbackData.reply;
+          } else {
+            streamError = 'No response was returned by Minda. Please try again.';
+          }
+        }
+
+        streamDone = true;
+        await drainPromise;
+
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        if (streamError) {
+          setError(streamError);
+        }
+
+        const finalMarkdown = fullText.trim();
+
+        if (finalMarkdown) {
+          // Keep full Markdown visible smoothly; truncate only the Firestore copy if over the rule cap
+          const firestoreReply = finalMarkdown.slice(0, MESSAGE_MAX_LENGTH);
+
+          setActiveReply({
+            id: replyId,
+            content: firestoreReply,
+            created_at: replyCreatedAt,
+            streaming: false,
           });
-          await replyBatch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, path);
+          setLoading(false);
+
+          try {
+            const replyBatch = writeBatch(db);
+            replyBatch.set(aiMessageRef, {
+              conversationId,
+              userId,
+              content: firestoreReply,
+              role: 'assistant',
+              createdAt: serverTimestamp(),
+            });
+            replyBatch.update(doc(db, 'conversations', conversationId), {
+              lastMessage: firestoreReply
+                .replace(/```[\s\S]*?```/g, '[code]')
+                .replace(/[#*_`>]/g, '')
+                .trim()
+                .slice(0, LAST_MESSAGE_MAX_LENGTH),
+              updatedAt: serverTimestamp(),
+            });
+            await replyBatch.commit();
+          } catch (err) {
+            const details = logFirestoreError(err, OperationType.WRITE, path);
+            setError(`Failed to save AI reply: ${details}`);
+          }
+        }
+      } catch (err) {
+        streamDone = true;
+        stopRevealTimer();
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        setError(err instanceof Error ? err.message : 'Failed to reach Minda.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setActiveReply((prev) =>
+            prev && prev.streaming ? { ...prev, streaming: false } : prev
+          );
+          setLoading(false);
         }
       }
-    } catch (err) {
-      streamDone = true;
-      stopRevealTimer();
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'Failed to reach the AI service.');
-    } finally {
-      if (!controller.signal.aborted) {
-        setStreamingContent('');
-        setLoading(false);
-      }
-    }
+    },
+    [conversationId, conversationMissing, loading, messages, userId]
+  );
+
+  // Auto-send prompt + attachments passed from the empty landing composer
+  useEffect(() => {
+    if (!initialPrompt || sentInitialPromptRef.current) return;
+    sentInitialPromptRef.current = true;
+    onInitialPromptConsumed?.();
+    sendMessage(initialPrompt.text, initialPrompt.attachments, true);
+  }, [initialPrompt, onInitialPromptConsumed, sendMessage]);
+
+  const handleSubmit = () => {
+    sendMessage(input, attachments);
   };
 
+  const showEmptyLanding =
+    !loadingMessages && displayMessages.length === 0 && !loading && !initialPrompt;
+  const greetingText = userFirstName ? `Back at it, ${userFirstName}` : 'How can I help today?';
+
   return (
-    <div className="flex flex-col h-full bg-background">
-      {/* Header */}
-      <div className="border-b border-border px-6 py-4 backdrop-blur-sm">
-        <div className="max-w-4xl mx-auto">
-          <h1 className="text-xl font-bold text-foreground truncate">{conversationTitle}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">Your intelligent chat companion</p>
-        </div>
-      </div>
-
-      {/* Messages Container */}
-      <div className="flex-1 overflow-y-auto p-6">
-        <div className="max-w-2xl mx-auto space-y-4">
-          {loadingMessages ? (
-            <div className="flex items-center justify-center py-12">
-              <p className="text-sm text-muted-foreground">Loading messages...</p>
-            </div>
-          ) : messages.length === 0 && !loading ? (
-            <div className="flex flex-col items-center justify-center h-full text-center py-12">
-              <div className="mb-4 p-3 rounded-full bg-muted">
-                <svg className="w-8 h-8 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-              </div>
-              <h2 className="text-lg font-semibold text-foreground mb-2">Start a conversation</h2>
-              <p className="text-muted-foreground max-w-xs">Ask me anything and I&apos;ll do my best to help you</p>
-            </div>
-          ) : (
-            <>
-              {messages.map((message) => (
-                <MessageBubble key={message.id} message={message} />
-              ))}
-              {loading && streamingContent && (
-                <MessageBubble
-                  message={{
-                    id: 'streaming-reply',
-                    role: 'assistant',
-                    content: streamingContent,
-                    created_at: new Date().toISOString(),
-                  }}
-                  isStreaming
-                />
-              )}
-              {loading && !streamingContent && (
-                <div className="flex gap-3 justify-start">
-                  <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center flex-shrink-0">
-                    <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
-                      <path d="M10.5 1.5H5.75A2.25 2.25 0 003.5 3.75v12.5A2.25 2.25 0 005.75 18.5h8.5a2.25 2.25 0 002.25-2.25V10" />
-                      <path d="M10 5h5m-5 4h5m-5 4h3" strokeWidth={1.5} stroke="currentColor" fill="none" />
-                    </svg>
-                  </div>
-                  <div className="bg-muted text-foreground rounded-2xl rounded-tl-none px-4 py-3 flex items-center gap-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '0ms' }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '150ms' }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground animate-bounce" style={{ animationDelay: '300ms' }} />
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-          <div ref={messagesEndRef} />
-        </div>
-      </div>
-
-      {/* Input Area */}
-      <div className="border-t border-border bg-background/80 backdrop-blur-sm px-6 py-4">
-        <div className="max-w-2xl mx-auto">
-          {error && (
-            <p className="text-sm text-destructive mb-2">{error}</p>
-          )}
-          <div className="flex gap-3">
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
-              placeholder="Message AI Assistant..."
-              maxLength={MESSAGE_MAX_LENGTH}
-              disabled={loading || loadingMessages}
-              className="flex-1 px-4 py-3 bg-muted text-foreground placeholder-muted-foreground rounded-lg border border-border focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent disabled:opacity-50 transition-all"
-            />
-            <Button
-              onClick={handleSendMessage}
-              disabled={loading || loadingMessages || !input.trim()}
-              className="px-6 h-11 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition-all"
+    <div className="flex flex-col h-full bg-[#141413] text-[#eceae4] relative">
+      {/* Subtle single-row top header */}
+      <header className="h-14 px-4 sm:px-6 flex items-center justify-between gap-4 border-b border-white/[0.06] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={onOpenSidebar}
+              aria-label="Open sidebar"
+              title="Open sidebar"
+              className="p-1.5 rounded-lg text-[#9a968c] hover:text-[#eceae4] hover:bg-[#262522] transition-colors shrink-0"
             >
-              {loading ? (
-                <span className="flex items-center gap-2">
-                  <svg className="w-4 h-4 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                </span>
-              ) : (
-                <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
-                  <path d="M10.894 2.553a1 1 0 00-1.788 0l-7 14a1 1 0 001.169 1.409l5.951-1.429 5.951 1.429a1 1 0 001.169-1.409l-7-14z" />
-                </svg>
-              )}
-            </Button>
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+          )}
+          {!showEmptyLanding && (
+            <h1 className="text-sm font-medium text-[#d8d4ca] truncate">
+              {conversationTitle}
+            </h1>
+          )}
+        </div>
+        <span className="text-xs text-[#7d7970] whitespace-nowrap shrink-0 font-serif">
+          Minda
+        </span>
+      </header>
+
+      {showEmptyLanding ? (
+        <div className="flex-1 flex flex-col items-center justify-center px-4 sm:px-6 pb-16">
+          <div className="w-full max-w-2xl flex flex-col items-center">
+            <div className="flex items-center justify-center gap-3.5 mb-7 text-center">
+              <MindaLogo size={38} title="Minda" className="shrink-0" />
+              <h1 className="font-serif text-[clamp(1.75rem,3.4vw,2.45rem)] font-normal tracking-tight text-[#eceae4] text-balance leading-tight">
+                {greetingText}
+              </h1>
+            </div>
+
+            {error && (
+              <p className="w-full text-sm text-[#e37d6d] mb-3 px-1">{error}</p>
+            )}
+
+            <ChatComposer
+              value={input}
+              onChange={setInput}
+              attachments={attachments}
+              onAttachmentsChange={setAttachments}
+              onSubmit={handleSubmit}
+              disabled={loading || loadingMessages || conversationMissing}
+              loading={loading}
+              autoFocus
+            />
           </div>
         </div>
-      </div>
+      ) : (
+        <>
+          {/* Messages Lane */}
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-8">
+            <div className="max-w-3xl mx-auto space-y-7">
+              {loadingMessages ? (
+                <div className="space-y-6 pt-4">
+                  <div className="h-12 w-2/3 ml-auto rounded-2xl bg-white/[0.04] animate-pulse" />
+                  <div className="h-20 w-4/5 rounded-2xl bg-white/[0.03] animate-pulse" />
+                </div>
+              ) : (
+                <>
+                  {displayMessages.map((message) => (
+                    <MessageBubble
+                      key={message.id}
+                      message={message}
+                      isStreaming={Boolean(
+                        activeReply &&
+                          activeReply.id === message.id &&
+                          activeReply.streaming
+                      )}
+                    />
+                  ))}
+
+                  {loading && !activeReply?.content && (
+                    <div className="flex items-center gap-3.5 justify-start">
+                      <MindaLogo size={20} className="shrink-0" />
+                      <div className="flex items-center gap-1.5 py-2">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full bg-[#c96d46] animate-bounce"
+                          style={{ animationDelay: '0ms' }}
+                        />
+                        <span
+                          className="w-1.5 h-1.5 rounded-full bg-[#c96d46] animate-bounce"
+                          style={{ animationDelay: '150ms' }}
+                        />
+                        <span
+                          className="w-1.5 h-1.5 rounded-full bg-[#c96d46] animate-bounce"
+                          style={{ animationDelay: '300ms' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+              <div ref={messagesEndRef} />
+            </div>
+          </div>
+
+          {/* Docked bottom composer */}
+          <div className="px-4 sm:px-6 pb-4 pt-2 bg-[#141413] shrink-0">
+            <div className="max-w-3xl mx-auto">
+              {error && (
+                <p className="text-xs text-[#e37d6d] mb-2 px-1 leading-relaxed">
+                  {error}
+                </p>
+              )}
+              <ChatComposer
+                value={input}
+                onChange={setInput}
+                attachments={attachments}
+                onAttachmentsChange={setAttachments}
+                onSubmit={handleSubmit}
+                disabled={loading || loadingMessages || conversationMissing}
+                loading={loading}
+              />
+              <p className="text-[11px] text-[#736f66] text-center mt-2.5">
+                Minda can make mistakes. Double-check important info.
+              </p>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }
