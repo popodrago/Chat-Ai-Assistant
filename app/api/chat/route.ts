@@ -5,25 +5,51 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const SYSTEM_PROMPT = `You are Minda, a helpful AI assistant. You provide clear, concise, and accurate responses to user queries.
-You are knowledgeable about a wide range of topics and you explain things in an easy to understand way.
-You are honest about the limits of your knowledge and ask for clarification when needed.
-You maintain a friendly, natural, and conversational tone throughout the conversation.
-Write in plain text without raw Markdown symbols such as **, ##, backticks, or Markdown link syntax; use clear paragraphs and simple spacing instead.`;
+const SYSTEM_PROMPT = `You are Minda, a thoughtful, capable AI assistant. You provide clear, accurate, well-structured responses.
+Format your responses using clean GitHub-flavored Markdown so they are easy to scan and read:
+- Use concise headings (##, ###) to organize longer answers.
+- Use **bold** for key terms and takeaways, and *italics* for subtle emphasis.
+- Use bullet or numbered lists for steps and multiple points.
+- Use Markdown tables when comparing items or presenting structured data.
+- Wrap all code snippets in fenced code blocks with the exact programming language identifier (for example: \`\`\`python, \`\`\`typescript, \`\`\`javascript, \`\`\`tsx, \`\`\`sql, \`\`\`bash, \`\`\`json, \`\`\`css, \`\`\`html) so they render with accurate syntax highlighting. Use single backticks for inline code, filenames, and identifiers.
+- When the user attaches documents, PDFs, images, or code files, analyze them carefully and reference specific details from the attachment.
+Maintain a warm, direct, and helpful tone. Keep answers focused and concise unless the user asks for deep detail.`;
 
 const MAX_HISTORY_TURNS = 20;
 const MAX_MESSAGE_LENGTH = 5000;
+const MAX_ATTACHMENTS = 4;
+const MAX_BASE64_LENGTH = 4_200_000; // ~3 MB raw binary file
+const MAX_TEXT_ATTACHMENT_LENGTH = 200_000; // ~200 KB text/code file
 const MODELS_TO_TRY = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
 
 interface HistoryEntry {
   role: 'user' | 'assistant';
   content: string;
 }
 
+interface IncomingAttachment {
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'document' | 'text';
+  data: string;
+}
+
+type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type: string; data: string }
+  | { type: 'document'; mime_type: string; data: string };
+
 type InteractionInput =
   | string
   | Array<
-      | { type: 'user_input'; content: Array<{ type: 'text'; text: string }> }
+      | { type: 'user_input'; content: ContentBlock[] }
       | { type: 'model_output'; content: Array<{ type: 'text'; text: string }> }
     >;
 
@@ -50,6 +76,121 @@ function sanitizeHistory(raw: unknown): HistoryEntry[] {
       role: item.role,
       content: item.content.trim().slice(0, MAX_MESSAGE_LENGTH),
     }));
+}
+
+function sanitizeAttachments(raw: unknown): {
+  attachments: IncomingAttachment[];
+  error?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return { attachments: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { attachments: [], error: 'Invalid attachments format.' };
+  }
+  if (raw.length > MAX_ATTACHMENTS) {
+    return {
+      attachments: [],
+      error: `You can attach up to ${MAX_ATTACHMENTS} files per message.`,
+    };
+  }
+
+  const sanitized: IncomingAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      return { attachments: [], error: 'Invalid attachment entry.' };
+    }
+    const candidate = item as Record<string, unknown>;
+    const name =
+      typeof candidate.name === 'string' ? candidate.name.trim().slice(0, 180) : 'file';
+    const mimeType =
+      typeof candidate.mimeType === 'string' ? candidate.mimeType.trim().toLowerCase() : '';
+    const kind = candidate.kind;
+    const data = typeof candidate.data === 'string' ? candidate.data : '';
+
+    if (!data) {
+      return { attachments: [], error: `Attachment "${name}" is empty.` };
+    }
+
+    if (kind === 'image') {
+      if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+        return {
+          attachments: [],
+          error: `Unsupported image type "${mimeType}" for "${name}".`,
+        };
+      }
+      if (data.length > MAX_BASE64_LENGTH) {
+        return {
+          attachments: [],
+          error: `Image "${name}" exceeds the 3 MB size limit.`,
+        };
+      }
+      sanitized.push({ name, mimeType, kind: 'image', data });
+    } else if (kind === 'document') {
+      if (mimeType !== 'application/pdf') {
+        return {
+          attachments: [],
+          error: `Only PDF binary documents are supported ("${name}").`,
+        };
+      }
+      if (data.length > MAX_BASE64_LENGTH) {
+        return {
+          attachments: [],
+          error: `Document "${name}" exceeds the 3 MB size limit.`,
+        };
+      }
+      sanitized.push({ name, mimeType: 'application/pdf', kind: 'document', data });
+    } else if (kind === 'text') {
+      if (data.length > MAX_TEXT_ATTACHMENT_LENGTH) {
+        return {
+          attachments: [],
+          error: `Text/code file "${name}" exceeds the 200 KB size limit.`,
+        };
+      }
+      sanitized.push({ name, mimeType: mimeType || 'text/plain', kind: 'text', data });
+    } else {
+      return { attachments: [], error: `Unsupported attachment kind for "${name}".` };
+    }
+  }
+
+  return { attachments: sanitized };
+}
+
+function buildCurrentUserContent(
+  message: string,
+  attachments: IncomingAttachment[]
+): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+
+  for (const file of attachments) {
+    if (file.kind === 'image') {
+      blocks.push({
+        type: 'image',
+        mime_type: file.mimeType,
+        data: file.data,
+      });
+    } else if (file.kind === 'document') {
+      blocks.push({
+        type: 'document',
+        mime_type: file.mimeType,
+        data: file.data,
+      });
+    } else {
+      blocks.push({
+        type: 'text',
+        text: `Attached file: ${file.name}\n\`\`\`\n${file.data}\n\`\`\``,
+      });
+    }
+  }
+
+  const promptText =
+    message ||
+    (attachments.length === 1
+      ? `Please analyze the attached file "${attachments[0].name}" and summarize the key points.`
+      : 'Please analyze the attached files and summarize the key points.');
+
+  blocks.push({ type: 'text', text: promptText });
+  return blocks;
 }
 
 function isRetryableError(error: unknown): boolean {
@@ -129,7 +270,12 @@ export async function POST(req: Request) {
       );
     }
 
-    let body: { message?: unknown; history?: unknown; stream?: unknown };
+    let body: {
+      message?: unknown;
+      history?: unknown;
+      attachments?: unknown;
+      stream?: unknown;
+    };
     try {
       body = await req.json();
     } catch {
@@ -139,8 +285,16 @@ export async function POST(req: Request) {
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     const wantsStream = body?.stream !== false;
 
-    if (!message) {
-      return NextResponse.json({ error: 'Message is required.' }, { status: 400 });
+    const { attachments, error: attachmentError } = sanitizeAttachments(body?.attachments);
+    if (attachmentError) {
+      return NextResponse.json({ error: attachmentError }, { status: 400 });
+    }
+
+    if (!message && attachments.length === 0) {
+      return NextResponse.json(
+        { error: 'Please enter a message or attach a file.' },
+        { status: 400 }
+      );
     }
 
     if (message.length > MAX_MESSAGE_LENGTH) {
@@ -154,7 +308,7 @@ export async function POST(req: Request) {
     const ai = getGeminiClient();
 
     const input: InteractionInput =
-      history.length > 0
+      history.length > 0 || attachments.length > 0
         ? [
             ...history.map((entry) =>
               entry.role === 'user'
@@ -169,12 +323,11 @@ export async function POST(req: Request) {
             ),
             {
               type: 'user_input' as const,
-              content: [{ type: 'text' as const, text: message }],
+              content: buildCurrentUserContent(message, attachments),
             },
           ]
         : message;
 
-    // Non-streaming JSON fallback for proxies/hosts that buffer or strip SSE
     if (!wantsStream) {
       const reply = await createReplyWithRetry(ai, input);
       return NextResponse.json({ reply });

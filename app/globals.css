@@ -125,3 +125,73 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+
+/* Syntax highlighting colors tuned for Minda's warm dark code blocks */
+.hljs {
+  color: #e6e3dc;
+  background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #7f7b72;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag,
+.hljs-meta .hljs-keyword {
+  color: #e28d6b;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-template-variable,
+.hljs-meta .hljs-string {
+  color: #98c78a;
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-attr {
+  color: #e6bd78;
+}
+
+.hljs-title,
+.hljs-title\.function_,
+.hljs-section,
+.hljs-name {
+  color: #7db4e0;
+}
+
+.hljs-type,
+.hljs-title\.class_,
+.hljs-built_in,
+.hljs-class .hljs-title {
+  color: #c7a2e8;
+}
+
+.hljs-attribute,
+.hljs-selector-id,
+.hljs-selector-class,
+.hljs-params {
+  color: #8cc9c4;
+}
+
+.hljs-deletion {
+  color: #e57a6c;
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}
+

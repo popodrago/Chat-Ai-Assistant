@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   auth,
@@ -13,11 +13,16 @@ import {
   OperationType,
   type User,
 } from '@/firebase';
-import ChatInterface from '@/components/chat-interface';
+import ChatInterface, { PendingPromptPayload } from '@/components/chat-interface';
 import ChatSidebar from '@/components/chat-sidebar';
+import ChatComposer from '@/components/chat-composer';
 import FirestoreErrorBoundary from '@/components/firestore-error-boundary';
 import { MindaLogo } from '@/components/minda-logo';
-import { ArrowUp, PanelLeftOpen } from 'lucide-react';
+import {
+  ChatAttachment,
+  formatMessageWithAttachmentNames,
+} from '@/lib/attachments';
+import { PanelLeftOpen } from 'lucide-react';
 
 const DEFAULT_TITLE = 'New Conversation';
 const MESSAGE_MAX_LENGTH = 5000;
@@ -37,15 +42,12 @@ export default function ChatPageContent() {
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
-  const [pendingPrompt, setPendingPrompt] = useState<{
-    conversationId: string;
-    text: string;
-  } | null>(null);
+  const [pendingPrompt, setPendingPrompt] = useState<PendingPromptPayload | null>(null);
   const [landingInput, setLandingInput] = useState('');
+  const [landingAttachments, setLandingAttachments] = useState<ChatAttachment[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [isMounted, setIsMounted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const landingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -79,13 +81,6 @@ export default function ChatPageContent() {
     setConversationId(id || null);
   }, [searchParams, isMounted]);
 
-  useEffect(() => {
-    const el = landingTextareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-  }, [landingInput]);
-
   const handleSelectConversation = (id: string) => {
     setActionError(null);
     setPendingPrompt(null);
@@ -101,30 +96,37 @@ export default function ChatPageContent() {
     }
   };
 
-  const createConversationAndOpen = async (initialText?: string) => {
+  const createConversationAndOpen = async (
+    initialText: string,
+    initialAttachments: ChatAttachment[]
+  ) => {
     if (!user || creating) return;
 
     setCreating(true);
     setActionError(null);
     const path = 'conversations';
-    const trimmed = initialText?.trim().slice(0, MESSAGE_MAX_LENGTH) || '';
+    const trimmed = initialText.trim().slice(0, MESSAGE_MAX_LENGTH);
+    const preview = formatMessageWithAttachmentNames(trimmed, initialAttachments);
+    const titleSource =
+      trimmed || (initialAttachments[0]?.name ?? DEFAULT_TITLE);
 
     try {
       const docRef = await addDoc(collection(db, path), {
         userId: user.uid,
-        title: trimmed ? trimmed.slice(0, 120) : DEFAULT_TITLE,
-        lastMessage: trimmed ? trimmed.slice(0, 160) : '',
+        title: titleSource.slice(0, 120),
+        lastMessage: preview.slice(0, 160),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
       if (docRef.id) {
-        if (trimmed) {
-          setPendingPrompt({ conversationId: docRef.id, text: trimmed });
-          setLandingInput('');
-        } else {
-          setPendingPrompt(null);
-        }
+        setPendingPrompt({
+          conversationId: docRef.id,
+          text: trimmed,
+          attachments: initialAttachments,
+        });
+        setLandingInput('');
+        setLandingAttachments([]);
         setConversationId(docRef.id);
         router.push(`/chat?id=${docRef.id}`);
       }
@@ -144,9 +146,8 @@ export default function ChatPageContent() {
   };
 
   const handleLandingSubmit = () => {
-    const trimmed = landingInput.trim();
-    if (!trimmed || creating) return;
-    createConversationAndOpen(trimmed);
+    if ((!landingInput.trim() && landingAttachments.length === 0) || creating) return;
+    createConversationAndOpen(landingInput, landingAttachments);
   };
 
   if (loading || !user) {
@@ -195,13 +196,12 @@ export default function ChatPageContent() {
               conversationId={conversationId}
               initialPrompt={
                 pendingPrompt?.conversationId === conversationId
-                  ? pendingPrompt.text
+                  ? pendingPrompt
                   : null
               }
               onInitialPromptConsumed={() => setPendingPrompt(null)}
               sidebarOpen={sidebarOpen}
               onOpenSidebar={() => setSidebarOpen(true)}
-              onNewChat={handleNewChat}
             />
           ) : (
             <div className="flex flex-col h-full bg-[#141413]">
@@ -231,48 +231,16 @@ export default function ChatPageContent() {
                     </h1>
                   </div>
 
-                  <div className="w-full rounded-2xl bg-[#262522] border border-white/[0.1] shadow-[0_14px_42px_rgba(0,0,0,0.36)] transition-colors focus-within:border-[#c96d46]/55">
-                    <textarea
-                      ref={landingTextareaRef}
-                      rows={1}
-                      value={landingInput}
-                      onChange={(e) => setLandingInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (
-                          e.key === 'Enter' &&
-                          !e.shiftKey &&
-                          !e.nativeEvent.isComposing
-                        ) {
-                          e.preventDefault();
-                          handleLandingSubmit();
-                        }
-                      }}
-                      placeholder="How can I help you today?"
-                      maxLength={MESSAGE_MAX_LENGTH}
-                      disabled={creating}
-                      autoFocus
-                      className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[15px] leading-relaxed text-[#eceae4] placeholder:text-[#8c887e] focus:outline-none disabled:opacity-50 max-h-48 overflow-y-auto"
-                    />
-                    <div className="flex items-center justify-between px-3 pb-3 pt-1">
-                      <span className="text-xs text-[#7d7970] pl-1">
-                        Shift + Enter for new line
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={handleLandingSubmit}
-                        disabled={creating || !landingInput.trim()}
-                        aria-label="Send message"
-                        className="w-8 h-8 rounded-lg bg-[#c96d46] hover:bg-[#b85f3b] text-[#fffaf6] flex items-center justify-center transition-colors disabled:bg-[#3a3834] disabled:text-[#7a766d] disabled:cursor-not-allowed"
-                      >
-                        {creating ? (
-                          <span className="w-3.5 h-3.5 border-2 border-[#fffaf6]/40 border-t-[#fffaf6] rounded-full animate-spin" />
-                        ) : (
-                          <ArrowUp className="w-4 h-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                  <ChatComposer
+                    value={landingInput}
+                    onChange={setLandingInput}
+                    attachments={landingAttachments}
+                    onAttachmentsChange={setLandingAttachments}
+                    onSubmit={handleLandingSubmit}
+                    disabled={creating}
+                    loading={creating}
+                    autoFocus
+                  />
                 </div>
               </div>
             </div>

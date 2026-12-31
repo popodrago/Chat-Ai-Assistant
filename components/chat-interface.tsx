@@ -15,10 +15,15 @@ import {
   logFirestoreError,
   OperationType,
 } from '@/firebase';
-import { stripMarkdown } from '@/lib/strip-markdown';
 import { MindaLogo } from '@/components/minda-logo';
 import MessageBubble from './message-bubble';
-import { ArrowUp, PanelLeftOpen, Plus } from 'lucide-react';
+import ChatComposer from './chat-composer';
+import {
+  ChatAttachment,
+  formatMessageWithAttachmentNames,
+  serializeAttachmentsForApi,
+} from '@/lib/attachments';
+import { PanelLeftOpen } from 'lucide-react';
 
 const MESSAGE_MAX_LENGTH = 5000;
 const TITLE_MAX_LENGTH = 120;
@@ -33,6 +38,12 @@ interface Message {
   created_at: string;
 }
 
+export interface PendingPromptPayload {
+  conversationId: string;
+  text: string;
+  attachments: ChatAttachment[];
+}
+
 export default function ChatInterface({
   userId,
   userFirstName,
@@ -41,21 +52,20 @@ export default function ChatInterface({
   onInitialPromptConsumed,
   sidebarOpen,
   onOpenSidebar,
-  onNewChat,
 }: {
   userId: string;
   userFirstName: string;
   conversationId: string;
-  initialPrompt?: string | null;
+  initialPrompt?: PendingPromptPayload | null;
   onInitialPromptConsumed?: () => void;
   sidebarOpen: boolean;
   onOpenSidebar: () => void;
-  onNewChat: () => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(!initialPrompt);
   const [conversationTitle, setConversationTitle] = useState('New Conversation');
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeReply, setActiveReply] = useState<{
     id: string;
@@ -66,7 +76,6 @@ export default function ChatInterface({
   const [conversationMissing, setConversationMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const sentInitialPromptRef = useRef(false);
@@ -103,7 +112,9 @@ export default function ChatInterface({
         } else {
           setConversationMissing(true);
           setConversationTitle('Conversation not found');
-          setError('This conversation no longer exists. Select another thread or start a new chat.');
+          setError(
+            'This conversation no longer exists. Select another thread or start a new chat.'
+          );
         }
       },
       (err) => {
@@ -200,14 +211,6 @@ export default function ChatInterface({
     lastRenderedTailLengthRef.current = tailLen;
   }, [displayMessages, activeReply?.streaming]);
 
-  // Auto-resize composer textarea cleanly
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-  }, [input]);
-
   const stopRevealTimer = () => {
     if (revealTimerRef.current) {
       clearInterval(revealTimerRef.current);
@@ -216,9 +219,26 @@ export default function ChatInterface({
   };
 
   const sendMessage = useCallback(
-    async (rawText: string, forceFirstMessage = false) => {
+    async (
+      rawText: string,
+      selectedAttachments: ChatAttachment[],
+      forceFirstMessage = false
+    ) => {
       const userMessage = rawText.trim().slice(0, MESSAGE_MAX_LENGTH);
-      if (!userMessage || !conversationId || loading || conversationMissing) return;
+      if (
+        (!userMessage && selectedAttachments.length === 0) ||
+        !conversationId ||
+        loading ||
+        conversationMissing
+      ) {
+        return;
+      }
+
+      const persistedUserContent = formatMessageWithAttachmentNames(
+        userMessage,
+        selectedAttachments
+      ).slice(0, MESSAGE_MAX_LENGTH);
+      const apiAttachments = serializeAttachmentsForApi(selectedAttachments);
 
       const priorHistory = messages.slice(-HISTORY_CONTEXT_COUNT).map((msg) => ({
         role: msg.role,
@@ -228,6 +248,7 @@ export default function ChatInterface({
       const path = `conversations/${conversationId}/messages`;
 
       setInput('');
+      setAttachments([]);
       setError(null);
       setActiveReply(null);
       setLoading(true);
@@ -239,21 +260,27 @@ export default function ChatInterface({
         batch.set(userMessageRef, {
           conversationId,
           userId,
-          content: userMessage,
+          content: persistedUserContent,
           role: 'user',
           createdAt: serverTimestamp(),
         });
+
+        const titleSource =
+          userMessage ||
+          (selectedAttachments.length > 0
+            ? selectedAttachments[0].name
+            : 'New Conversation');
 
         const conversationUpdate: {
           lastMessage: string;
           updatedAt: ReturnType<typeof serverTimestamp>;
           title?: string;
         } = {
-          lastMessage: userMessage.slice(0, LAST_MESSAGE_MAX_LENGTH),
+          lastMessage: persistedUserContent.slice(0, LAST_MESSAGE_MAX_LENGTH),
           updatedAt: serverTimestamp(),
         };
         if (isFirstMessage) {
-          conversationUpdate.title = userMessage.slice(0, TITLE_MAX_LENGTH);
+          conversationUpdate.title = titleSource.slice(0, TITLE_MAX_LENGTH);
         }
 
         batch.update(doc(db, 'conversations', conversationId), conversationUpdate);
@@ -265,7 +292,7 @@ export default function ChatInterface({
         return;
       }
 
-      // 2. Stream AI response with a smooth live typing flow
+      // 2. Stream rich Markdown AI response with a smooth live typing cadence
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -293,7 +320,7 @@ export default function ChatInterface({
             const remaining = fullText.length - displayedLength;
             if (remaining > 0) {
               const step =
-                remaining > 180 ? 8 : remaining > 80 ? 4 : remaining > 30 ? 2 : 1;
+                remaining > 220 ? 12 : remaining > 90 ? 6 : remaining > 30 ? 3 : 2;
               displayedLength = Math.min(fullText.length, displayedLength + step);
               setActiveReply({
                 id: replyId,
@@ -314,7 +341,11 @@ export default function ChatInterface({
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: userMessage, history: priorHistory }),
+          body: JSON.stringify({
+            message: userMessage,
+            history: priorHistory,
+            attachments: apiAttachments,
+          }),
           signal: controller.signal,
         });
 
@@ -396,6 +427,7 @@ export default function ChatInterface({
             body: JSON.stringify({
               message: userMessage,
               history: priorHistory,
+              attachments: apiAttachments,
               stream: false,
             }),
             signal: controller.signal,
@@ -426,13 +458,15 @@ export default function ChatInterface({
           setError(streamError);
         }
 
-        const cleanedReply = stripMarkdown(fullText).trim().slice(0, MESSAGE_MAX_LENGTH);
+        const finalMarkdown = fullText.trim();
 
-        if (cleanedReply) {
-          // Smoothly end the live cursor in place using the exact same reply ID & DOM node
+        if (finalMarkdown) {
+          // Keep full Markdown visible smoothly; truncate only the Firestore copy if over the rule cap
+          const firestoreReply = finalMarkdown.slice(0, MESSAGE_MAX_LENGTH);
+
           setActiveReply({
             id: replyId,
-            content: cleanedReply,
+            content: firestoreReply,
             created_at: replyCreatedAt,
             streaming: false,
           });
@@ -443,12 +477,16 @@ export default function ChatInterface({
             replyBatch.set(aiMessageRef, {
               conversationId,
               userId,
-              content: cleanedReply,
+              content: firestoreReply,
               role: 'assistant',
               createdAt: serverTimestamp(),
             });
             replyBatch.update(doc(db, 'conversations', conversationId), {
-              lastMessage: cleanedReply.slice(0, LAST_MESSAGE_MAX_LENGTH),
+              lastMessage: firestoreReply
+                .replace(/```[\s\S]*?```/g, '[code]')
+                .replace(/[#*_`>]/g, '')
+                .trim()
+                .slice(0, LAST_MESSAGE_MAX_LENGTH),
               updatedAt: serverTimestamp(),
             });
             await replyBatch.commit();
@@ -476,72 +514,21 @@ export default function ChatInterface({
     [conversationId, conversationMissing, loading, messages, userId]
   );
 
-  // Auto-send prompt passed from the empty landing composer
+  // Auto-send prompt + attachments passed from the empty landing composer
   useEffect(() => {
     if (!initialPrompt || sentInitialPromptRef.current) return;
     sentInitialPromptRef.current = true;
     onInitialPromptConsumed?.();
-    sendMessage(initialPrompt, true);
+    sendMessage(initialPrompt.text, initialPrompt.attachments, true);
   }, [initialPrompt, onInitialPromptConsumed, sendMessage]);
 
   const handleSubmit = () => {
-    sendMessage(input);
+    sendMessage(input, attachments);
   };
 
   const showEmptyLanding =
     !loadingMessages && displayMessages.length === 0 && !loading && !initialPrompt;
   const greetingText = userFirstName ? `Back at it, ${userFirstName}` : 'How can I help today?';
-
-  const composerBox = (
-    <div className="w-full rounded-2xl bg-[#262522] border border-white/[0.1] shadow-[0_12px_36px_rgba(0,0,0,0.34)] transition-colors focus-within:border-[#c96d46]/55">
-      <textarea
-        ref={textareaRef}
-        rows={1}
-        value={input}
-        onChange={(e) => setInput(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            handleSubmit();
-          }
-        }}
-        placeholder="How can I help you today?"
-        maxLength={MESSAGE_MAX_LENGTH}
-        disabled={loading || loadingMessages || conversationMissing}
-        className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[15px] leading-relaxed text-[#eceae4] placeholder:text-[#8c887e] focus:outline-none disabled:opacity-50 max-h-48 overflow-y-auto"
-      />
-      <div className="flex items-center justify-between px-3 pb-3 pt-1">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onNewChat}
-            aria-label="Start new chat"
-            title="New chat"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#9a968c] hover:text-[#eceae4] hover:bg-white/[0.06] transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
-          <span className="hidden sm:inline text-xs text-[#7d7970]">
-            Shift + Enter for new line
-          </span>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleSubmit}
-          disabled={loading || loadingMessages || conversationMissing || !input.trim()}
-          aria-label="Send message"
-          className="w-8 h-8 rounded-lg bg-[#c96d46] hover:bg-[#b85f3b] text-[#fffaf6] flex items-center justify-center transition-colors disabled:bg-[#3a3834] disabled:text-[#7a766d] disabled:cursor-not-allowed"
-        >
-          {loading ? (
-            <span className="w-3.5 h-3.5 border-2 border-[#fffaf6]/40 border-t-[#fffaf6] rounded-full animate-spin" />
-          ) : (
-            <ArrowUp className="w-4 h-4" />
-          )}
-        </button>
-      </div>
-    </div>
-  );
 
   return (
     <div className="flex flex-col h-full bg-[#141413] text-[#eceae4] relative">
@@ -584,7 +571,16 @@ export default function ChatInterface({
               <p className="w-full text-sm text-[#e37d6d] mb-3 px-1">{error}</p>
             )}
 
-            {composerBox}
+            <ChatComposer
+              value={input}
+              onChange={setInput}
+              attachments={attachments}
+              onAttachmentsChange={setAttachments}
+              onSubmit={handleSubmit}
+              disabled={loading || loadingMessages || conversationMissing}
+              loading={loading}
+              autoFocus
+            />
           </div>
         </div>
       ) : (
@@ -644,7 +640,15 @@ export default function ChatInterface({
                   {error}
                 </p>
               )}
-              {composerBox}
+              <ChatComposer
+                value={input}
+                onChange={setInput}
+                attachments={attachments}
+                onAttachmentsChange={setAttachments}
+                onSubmit={handleSubmit}
+                disabled={loading || loadingMessages || conversationMissing}
+                loading={loading}
+              />
               <p className="text-[11px] text-[#736f66] text-center mt-2.5">
                 Minda can make mistakes. Double-check important info.
               </p>
