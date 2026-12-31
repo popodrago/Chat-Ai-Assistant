@@ -3,6 +3,7 @@
 <img src="./public/icon.svg" alt="Minda logo" width="64" height="64" />
 
 # Minda
+<img width="1837" height="945" alt="image" src="https://github.com/user-attachments/assets/62fcab4a-bd2c-4977-a699-2fcb41b9d544" />
 
 **A thoughtful AI chat workspace built for calm, focused conversations, code, and document analysis.**
 
