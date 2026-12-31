@@ -320,7 +320,7 @@ export default function ChatInterface({
             const remaining = fullText.length - displayedLength;
             if (remaining > 0) {
               const step =
-                remaining > 220 ? 12 : remaining > 90 ? 6 : remaining > 30 ? 3 : 2;
+                remaining > 220 ? 18 : remaining > 90 ? 10 : remaining > 30 ? 5 : 3;
               displayedLength = Math.min(fullText.length, displayedLength + step);
               setActiveReply({
                 id: replyId,
@@ -332,7 +332,7 @@ export default function ChatInterface({
               stopRevealTimer();
               resolve();
             }
-          }, 20);
+          }, 35);
         });
 
       const drainPromise = waitForRevealDrain();
@@ -350,22 +350,60 @@ export default function ChatInterface({
         });
 
         const contentType = res.headers.get('content-type') || '';
+        let handledByRetry = false;
 
         if (!res.ok) {
-          streamDone = true;
-          const data = contentType.includes('application/json') ? await res.json() : null;
-          if ((res.status === 404 || res.status === 405) && !data) {
-            streamError =
-              'Minda chat requires a server runtime for POST /api/chat (HTTP ' +
-              res.status +
-              '). Deploy to Vercel or use the published app.';
+          const isTransientGateway =
+            res.status === 502 || res.status === 503 || res.status === 504;
+
+          if (isTransientGateway && !controller.signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            if (controller.signal.aborted) return;
+
+            const retryRes = await fetch('/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: userMessage,
+                history: priorHistory,
+                attachments: apiAttachments,
+                stream: false,
+              }),
+              signal: controller.signal,
+            });
+            const retryType = retryRes.headers.get('content-type') || '';
+            const retryData = retryType.includes('application/json')
+              ? await retryRes.json()
+              : null;
+
+            if (retryRes.ok && typeof retryData?.reply === 'string' && retryData.reply.trim()) {
+              fullText = retryData.reply;
+              handledByRetry = true;
+            } else {
+              streamDone = true;
+              streamError =
+                retryData?.error ||
+                `Failed to generate AI response (HTTP ${retryRes.status}).`;
+              await drainPromise;
+              setError(streamError);
+              return;
+            }
           } else {
-            streamError =
-              data?.error || `Failed to generate AI response (HTTP ${res.status}).`;
+            streamDone = true;
+            const data = contentType.includes('application/json') ? await res.json() : null;
+            if ((res.status === 404 || res.status === 405) && !data) {
+              streamError =
+                'Minda chat requires a server runtime for POST /api/chat (HTTP ' +
+                res.status +
+                '). Deploy to Vercel or use the published app.';
+            } else {
+              streamError =
+                data?.error || `Failed to generate AI response (HTTP ${res.status}).`;
+            }
+            await drainPromise;
+            setError(streamError);
+            return;
           }
-          await drainPromise;
-          setError(streamError);
-          return;
         }
 
         const processSseChunk = (rawBlock: string) => {
@@ -388,7 +426,7 @@ export default function ChatInterface({
           }
         };
 
-        if (contentType.includes('text/event-stream') && res.body) {
+        if (!handledByRetry && contentType.includes('text/event-stream') && res.body) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let sseBuffer = '';
@@ -413,7 +451,7 @@ export default function ChatInterface({
           if (trailing) {
             processSseChunk(trailing);
           }
-        } else {
+        } else if (!handledByRetry) {
           const data = contentType.includes('application/json') ? await res.json() : null;
           if (typeof data?.reply === 'string') {
             fullText = data.reply;

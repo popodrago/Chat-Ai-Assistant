@@ -1,5 +1,6 @@
 'use client';
 
+import { memo } from 'react';
 import { FileText } from 'lucide-react';
 import { MindaLogo } from '@/components/minda-logo';
 import MarkdownContent from '@/components/markdown-content';
@@ -12,7 +13,7 @@ interface Message {
   created_at: string;
 }
 
-export default function MessageBubble({
+const MessageBubble = memo(function MessageBubble({
   message,
   isStreaming = false,
 }: {
@@ -76,4 +77,6 @@ export default function MessageBubble({
       </div>
     </div>
   );
-}
+});
+
+export default MessageBubble;

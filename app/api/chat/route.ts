@@ -333,8 +333,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ reply });
     }
 
-    const geminiStream = await createStreamWithRetry(ai, input);
-
     const encoder = new TextEncoder();
     const readable = new ReadableStream({
       async start(controller) {
@@ -342,7 +340,11 @@ export async function POST(req: Request) {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
         };
 
+        // Immediately flush a comment frame so reverse proxies don't time out with HTTP 502 while Gemini warms up
+        controller.enqueue(encoder.encode(': connected\n\n'));
+
         try {
+          const geminiStream = await createStreamWithRetry(ai, input);
           for await (const event of geminiStream) {
             if (
               event.event_type === 'step.delta' &&
