@@ -54,11 +54,14 @@ export default function MessageBubble({
             />
           )}
         </p>
-        {!isStreaming && (
-          <p className="text-[11px] text-[#7c786f] tabular-nums mt-2">
-            Minda · {formattedTime}
-          </p>
-        )}
+        <p
+          className={`text-[11px] text-[#7c786f] tabular-nums mt-2 h-4 transition-opacity duration-200 ${
+            isStreaming ? 'opacity-0 pointer-events-none select-none' : 'opacity-100'
+          }`}
+          aria-hidden={isStreaming}
+        >
+          Minda · {formattedTime}
+        </p>
       </div>
     </div>
   );

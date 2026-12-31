@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   db,
   collection,
@@ -57,7 +57,12 @@ export default function ChatInterface({
   const [conversationTitle, setConversationTitle] = useState('New Conversation');
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [streamingContent, setStreamingContent] = useState('');
+  const [activeReply, setActiveReply] = useState<{
+    id: string;
+    content: string;
+    created_at: string;
+    streaming: boolean;
+  } | null>(null);
   const [conversationMissing, setConversationMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -65,6 +70,8 @@ export default function ChatInterface({
   const abortControllerRef = useRef<AbortController | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const sentInitialPromptRef = useRef(false);
+  const lastRenderedCountRef = useRef(0);
+  const lastRenderedTailLengthRef = useRef(0);
 
   // Cancel any active stream or reveal timer on unmount / conversation switch
   useEffect(() => {
@@ -116,8 +123,10 @@ export default function ChatInterface({
       setLoadingMessages(true);
     }
     setMessages([]);
-    setStreamingContent('');
+    setActiveReply(null);
     setError(null);
+    lastRenderedCountRef.current = 0;
+    lastRenderedTailLengthRef.current = 0;
 
     const path = `conversations/${conversationId}/messages`;
     const messagesRef = collection(db, 'conversations', conversationId, 'messages');
@@ -151,10 +160,45 @@ export default function ChatInterface({
     return () => unsubscribe();
   }, [userId, conversationId, initialPrompt]);
 
-  // Scroll down smoothly as messages and streamed words appear
+  // Clear local activeReply once Firestore snapshot delivers the exact same message ID
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, streamingContent, loading]);
+    if (!activeReply || activeReply.streaming) return;
+    if (messages.some((m) => m.id === activeReply.id)) {
+      setActiveReply(null);
+    }
+  }, [messages, activeReply]);
+
+  const displayMessages = useMemo(() => {
+    if (!activeReply || !activeReply.content) return messages;
+    if (messages.some((m) => m.id === activeReply.id)) return messages;
+    return [
+      ...messages,
+      {
+        id: activeReply.id,
+        role: 'assistant' as const,
+        content: activeReply.content,
+        created_at: activeReply.created_at,
+      },
+    ];
+  }, [messages, activeReply]);
+
+  // Scroll only when a new message is added or streaming text actually grows
+  useEffect(() => {
+    const count = displayMessages.length;
+    const tailLen = count > 0 ? displayMessages[count - 1].content.length : 0;
+    const grew =
+      count > lastRenderedCountRef.current ||
+      (activeReply?.streaming && tailLen > lastRenderedTailLengthRef.current);
+
+    if (grew) {
+      messagesEndRef.current?.scrollIntoView({
+        behavior: activeReply?.streaming ? 'auto' : 'smooth',
+      });
+    }
+
+    lastRenderedCountRef.current = count;
+    lastRenderedTailLengthRef.current = tailLen;
+  }, [displayMessages, activeReply?.streaming]);
 
   // Auto-resize composer textarea cleanly
   useEffect(() => {
@@ -185,7 +229,7 @@ export default function ChatInterface({
 
       setInput('');
       setError(null);
-      setStreamingContent('');
+      setActiveReply(null);
       setLoading(true);
 
       try {
@@ -226,6 +270,11 @@ export default function ChatInterface({
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
+      // Pre-allocate the exact Firestore document ID so streaming and persisted nodes share one stable React key
+      const aiMessageRef = doc(collection(db, 'conversations', conversationId, 'messages'));
+      const replyId = aiMessageRef.id;
+      const replyCreatedAt = new Date().toISOString();
+
       let fullText = '';
       let displayedLength = 0;
       let streamDone = false;
@@ -246,7 +295,12 @@ export default function ChatInterface({
               const step =
                 remaining > 180 ? 8 : remaining > 80 ? 4 : remaining > 30 ? 2 : 1;
               displayedLength = Math.min(fullText.length, displayedLength + step);
-              setStreamingContent(fullText.slice(0, displayedLength));
+              setActiveReply({
+                id: replyId,
+                content: fullText.slice(0, displayedLength),
+                created_at: replyCreatedAt,
+                streaming: true,
+              });
             } else if (streamDone) {
               stopRevealTimer();
               resolve();
@@ -375,11 +429,17 @@ export default function ChatInterface({
         const cleanedReply = stripMarkdown(fullText).trim().slice(0, MESSAGE_MAX_LENGTH);
 
         if (cleanedReply) {
+          // Smoothly end the live cursor in place using the exact same reply ID & DOM node
+          setActiveReply({
+            id: replyId,
+            content: cleanedReply,
+            created_at: replyCreatedAt,
+            streaming: false,
+          });
+          setLoading(false);
+
           try {
             const replyBatch = writeBatch(db);
-            const aiMessageRef = doc(
-              collection(db, 'conversations', conversationId, 'messages')
-            );
             replyBatch.set(aiMessageRef, {
               conversationId,
               userId,
@@ -406,7 +466,9 @@ export default function ChatInterface({
         setError(err instanceof Error ? err.message : 'Failed to reach Minda.');
       } finally {
         if (!controller.signal.aborted) {
-          setStreamingContent('');
+          setActiveReply((prev) =>
+            prev && prev.streaming ? { ...prev, streaming: false } : prev
+          );
           setLoading(false);
         }
       }
@@ -426,7 +488,8 @@ export default function ChatInterface({
     sendMessage(input);
   };
 
-  const showEmptyLanding = !loadingMessages && messages.length === 0 && !loading && !initialPrompt;
+  const showEmptyLanding =
+    !loadingMessages && displayMessages.length === 0 && !loading && !initialPrompt;
   const greetingText = userFirstName ? `Back at it, ${userFirstName}` : 'How can I help today?';
 
   const composerBox = (
@@ -536,23 +599,19 @@ export default function ChatInterface({
                 </div>
               ) : (
                 <>
-                  {messages.map((message) => (
-                    <MessageBubble key={message.id} message={message} />
+                  {displayMessages.map((message) => (
+                    <MessageBubble
+                      key={message.id}
+                      message={message}
+                      isStreaming={Boolean(
+                        activeReply &&
+                          activeReply.id === message.id &&
+                          activeReply.streaming
+                      )}
+                    />
                   ))}
 
-                  {loading && streamingContent && (
-                    <MessageBubble
-                      message={{
-                        id: 'streaming-reply',
-                        role: 'assistant',
-                        content: streamingContent,
-                        created_at: new Date().toISOString(),
-                      }}
-                      isStreaming
-                    />
-                  )}
-
-                  {loading && !streamingContent && (
+                  {loading && !activeReply?.content && (
                     <div className="flex items-center gap-3.5 justify-start">
                       <MindaLogo size={20} className="shrink-0" />
                       <div className="flex items-center gap-1.5 py-2">
