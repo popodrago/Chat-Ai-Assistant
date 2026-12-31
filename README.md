@@ -1,19 +1,25 @@
 # AI Chat Assistant
 
-Intelligent conversations powered by advanced AI models.
+Intelligent conversations powered by Gemini AI and Firebase Firestore.
 
-run the app (copy and past don't click) : https://popodrago.github.io/Chat-Ai-Assistant/
-
-### Local Development
+## Local Development
 
 ```bash
 npm install
 npm run dev
 ```
 
-### Manual Build
+Create a `.env.local` file with:
 
 ```bash
-npm run build
+GEMINI_API_KEY=your_gemini_api_key
 ```
-The static files will be generated in the `out` folder.
+
+## Deploy on Vercel
+
+1. Push this repository to GitHub and import it in [Vercel](https://vercel.com/new).
+2. Vercel detects Next.js automatically (framework: `nextjs`).
+3. In **Project Settings → Environment Variables**, add:
+   - `GEMINI_API_KEY` — your Gemini API key (server-side only).
+4. Deploy the project.
+5. In the **Firebase Console** (`minda-9e84c`) under **Authentication → Settings → Authorized domains**, add your deployed Vercel domain (e.g. `your-app.vercel.app`) so Google sign-in works.

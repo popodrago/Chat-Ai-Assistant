@@ -235,9 +235,11 @@ export default function ChatInterface({
       if (!res.ok) {
         streamDone = true;
         const data = contentType.includes('application/json') ? await res.json() : null;
-        if (res.status === 404 && !data) {
+        if ((res.status === 404 || res.status === 405) && !data) {
           streamError =
-            'AI chat requires a server runtime for /api/chat. Static hosting like GitHub Pages cannot run server API routes.';
+            'AI chat requires a server runtime for POST /api/chat (HTTP ' +
+            res.status +
+            '). Deploy to Vercel or use the AI Studio published app.';
         } else {
           streamError =
             data?.error || `Failed to generate AI response (HTTP ${res.status}).`;

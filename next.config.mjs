@@ -1,14 +1,7 @@
-const isGitHubPages = process.env.GITHUB_PAGES === 'true';
-
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  output: isGitHubPages ? 'export' : 'standalone',
-  ...(isGitHubPages
-    ? {
-        basePath: '/Chat-Ai-Assistant',
-        trailingSlash: true,
-      }
-    : {}),
+  // Vercel handles Next.js builds natively; keep standalone output for non-Vercel hosts (e.g. AI Studio / Cloud Run).
+  ...(process.env.VERCEL ? {} : { output: 'standalone' }),
   typescript: {
     ignoreBuildErrors: true,
   },
