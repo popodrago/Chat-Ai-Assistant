@@ -9,7 +9,7 @@ import {
   collection,
   addDoc,
   serverTimestamp,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
   type User,
 } from '@/firebase';
@@ -90,8 +90,8 @@ export default function ChatPageContent() {
         router.push(`/chat?id=${docRef.id}`);
       }
     } catch (error) {
-      setActionError('Failed to create a new conversation.');
-      handleFirestoreError(error, OperationType.CREATE, path);
+      const details = logFirestoreError(error, OperationType.CREATE, path);
+      setActionError(`Failed to create a new conversation: ${details}`);
     } finally {
       setCreating(false);
     }

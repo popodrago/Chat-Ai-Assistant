@@ -12,7 +12,7 @@ import {
   writeBatch,
   serverTimestamp,
   Timestamp,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
 } from '@/firebase';
 import { Button } from '@/components/ui/button';
@@ -45,6 +45,7 @@ export default function ChatInterface({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
+  const [conversationMissing, setConversationMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -70,16 +71,22 @@ export default function ChatInterface({
       doc(db, 'conversations', conversationId),
       (snapshot) => {
         if (snapshot.exists()) {
+          setConversationMissing(false);
           const data = snapshot.data();
           if (typeof data.title === 'string' && data.title.trim()) {
             setConversationTitle(data.title.trim());
           } else {
             setConversationTitle('AI Assistant');
           }
+        } else {
+          setConversationMissing(true);
+          setConversationTitle('Conversation not found');
+          setError('This conversation no longer exists. Select another thread or start a new chat.');
         }
       },
       (err) => {
-        handleFirestoreError(err, OperationType.GET, convPath);
+        const details = logFirestoreError(err, OperationType.GET, convPath);
+        setError(`Unable to load conversation details: ${details}`);
       }
     );
 
@@ -119,7 +126,8 @@ export default function ChatInterface({
       },
       (err) => {
         setLoadingMessages(false);
-        handleFirestoreError(err, OperationType.LIST, path);
+        const details = logFirestoreError(err, OperationType.LIST, path);
+        setError(`Unable to load messages: ${details}`);
       }
     );
 
@@ -139,7 +147,7 @@ export default function ChatInterface({
   };
 
   const handleSendMessage = async () => {
-    if (!input.trim() || !conversationId || loading) return;
+    if (!input.trim() || !conversationId || loading || conversationMissing) return;
 
     const userMessage = input.trim().slice(0, MESSAGE_MAX_LENGTH);
     const priorHistory = messages.slice(-HISTORY_CONTEXT_COUNT).map((msg) => ({
@@ -182,7 +190,8 @@ export default function ChatInterface({
       await batch.commit();
     } catch (err) {
       setLoading(false);
-      handleFirestoreError(err, OperationType.WRITE, path);
+      const details = logFirestoreError(err, OperationType.WRITE, path);
+      setError(`Failed to save message: ${details}`);
       return;
     }
 
@@ -358,7 +367,8 @@ export default function ChatInterface({
           });
           await replyBatch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, path);
+          const details = logFirestoreError(err, OperationType.WRITE, path);
+          setError(`Failed to save AI reply: ${details}`);
         }
       }
     } catch (err) {
@@ -451,15 +461,20 @@ export default function ChatInterface({
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleSendMessage();
+                }
+              }}
               placeholder="Message AI Assistant..."
               maxLength={MESSAGE_MAX_LENGTH}
-              disabled={loading || loadingMessages}
+              disabled={loading || loadingMessages || conversationMissing}
               className="flex-1 px-4 py-3 bg-muted text-foreground placeholder-muted-foreground rounded-lg border border-border focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent disabled:opacity-50 transition-all"
             />
             <Button
               onClick={handleSendMessage}
-              disabled={loading || loadingMessages || !input.trim()}
+              disabled={loading || loadingMessages || conversationMissing || !input.trim()}
               className="px-6 h-11 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition-all"
             >
               {loading ? (

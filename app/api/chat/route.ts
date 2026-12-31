@@ -123,7 +123,7 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           error:
-            'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets and republish if running on a shared link.',
+            'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your hosting environment variables (Vercel: Project Settings > Environment Variables) and redeploy.',
         },
         { status: 500 }
       );

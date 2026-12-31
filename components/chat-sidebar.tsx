@@ -16,7 +16,7 @@ import {
   onSnapshot,
   serverTimestamp,
   Timestamp,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
 } from '@/firebase';
 import { Button } from '@/components/ui/button';
@@ -109,9 +109,9 @@ export default function ChatSidebar({
         setLoading(false);
       },
       (error) => {
-        setSidebarError('Unable to load saved conversations.');
+        const details = logFirestoreError(error, OperationType.LIST, path);
+        setSidebarError(`Unable to load saved conversations: ${details}`);
         setLoading(false);
-        handleFirestoreError(error, OperationType.LIST, path);
       }
     );
 
@@ -147,8 +147,8 @@ export default function ChatSidebar({
       setEditingId(null);
       setEditTitle('');
     } catch (error) {
-      setSidebarError('Failed to rename conversation.');
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const details = logFirestoreError(error, OperationType.UPDATE, path);
+      setSidebarError(`Failed to rename conversation: ${details}`);
     } finally {
       setBusyId(null);
     }
@@ -192,8 +192,8 @@ export default function ChatSidebar({
       setConfirmDeleteId(null);
       onConversationDeleted(conversationId);
     } catch (error) {
-      setSidebarError('Failed to delete conversation.');
-      handleFirestoreError(error, OperationType.DELETE, messagesPath);
+      const details = logFirestoreError(error, OperationType.DELETE, messagesPath);
+      setSidebarError(`Failed to delete conversation: ${details}`);
     } finally {
       setBusyId(null);
     }
