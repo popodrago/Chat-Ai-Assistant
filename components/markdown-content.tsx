@@ -73,9 +73,9 @@ function CodeBlock({
           )}
         </button>
       </div>
-      <div className="overflow-x-auto px-4 py-3.5 text-[13.5px] leading-[1.6] font-mono">
+      <pre className="m-0 overflow-x-auto px-4 py-3.5 font-mono text-[13.5px] leading-[1.65] text-[#e6e3dc] whitespace-pre [tab-size:2] [&_code]:block [&_code]:whitespace-pre [&_code]:bg-transparent [&_code]:p-0 [&_code]:m-0 [&_code]:border-0 [&_code]:rounded-none [&_code]:text-inherit [&_code]:text-[13.5px]">
         {children}
-      </div>
+      </pre>
     </div>
   );
 }
@@ -178,7 +178,7 @@ const MARKDOWN_COMPONENTS = {
       (className.includes('language-') || className.includes('hljs'));
     if (isBlock) {
       return (
-        <code className={`${className} block bg-transparent p-0`} {...props}>
+        <code className={`${className} block whitespace-pre bg-transparent p-0`} {...props}>
           {children}
         </code>
       );

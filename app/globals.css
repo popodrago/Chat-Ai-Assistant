@@ -126,6 +126,15 @@
   background: rgba(255, 255, 255, 0.24);
 }
 
+/* Preserve exact line breaks and indentation inside fenced code blocks */
+.minda-markdown pre,
+.minda-markdown pre code {
+  white-space: pre !important;
+  tab-size: 2;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 /* Syntax highlighting colors tuned for Minda's warm dark code blocks */
 .hljs {
   color: #e6e3dc;
